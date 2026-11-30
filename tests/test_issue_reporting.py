@@ -114,7 +114,7 @@ def test_first_and_repeated_handoff_update_one_managed_report_without_comments()
 def test_managed_mentions_exclude_unapproved_existing_assignees(update):
     assignees = [
         {"login": login, "type": "User"}
-        for login in ("human-reviewer", "kongwoojin", "KYM-P", "TTRR")
+        for login in ("human-reviewer", "TTRR", "kongwoojin", "KYM-P", "TTRR1007")
     ]
     github = IssueGitHub({
         "number": 29,
@@ -134,7 +134,8 @@ def test_managed_mentions_exclude_unapproved_existing_assignees(update):
         record_fix_progress(github, context, CONFIG)
 
     assert "@human-reviewer" not in github.issue["body"]
-    assert "@kongwoojin, @KYM-P, @TTRR" in github.issue["body"]
+    assert "@TTRR," not in github.issue["body"]
+    assert "@kongwoojin, @KYM-P, @TTRR1007" in github.issue["body"]
     assert github.issue["assignees"] == assignees
     assert github.comment_calls == 0
 

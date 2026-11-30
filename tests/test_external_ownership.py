@@ -142,7 +142,7 @@ class AssignmentGitHub:
         raise AssertionError(f"Unexpected API call: {method} {path}")
 
 
-@pytest.mark.parametrize("login", ["kongwoojin", "KYM-P", "TTRR", "kYm-p"])
+@pytest.mark.parametrize("login", ["kongwoojin", "KYM-P", "TTRR1007", "kYm-p"])
 def test_allowed_blamed_author_remains_preferred_case_insensitively(login):
     github = AssignmentGitHub(assignable=[login])
     source = SourceLocation(SOURCE_PATH, 1, RELEASE, HEAD, login)
@@ -159,15 +159,15 @@ def test_unapproved_authors_do_not_hide_allowed_prior_author_or_consume_candidat
             {"sha": f"{index:040x}", "author": {"login": f"other-{index}"}}
             for index in range(25)
         ],
-        {"sha": "d" * 40, "author": {"login": "TTRR"}},
+        {"sha": "d" * 40, "author": {"login": "TTRR1007"}},
     ]
-    github = AssignmentGitHub(assignable=["kongwoojin", "TTRR"], commits=commits)
+    github = AssignmentGitHub(assignable=["kongwoojin", "TTRR1007"], commits=commits)
     source = SourceLocation(SOURCE_PATH, 1, RELEASE, HEAD, "human-reviewer")
 
     assert ownership.find_human_assignee(
         github, bot_login="autofix[bot]", source=source,
-    ) == "TTRR"
-    assert github.looked_up == ["TTRR"]
+    ) == "TTRR1007"
+    assert github.looked_up == ["TTRR1007"]
 
 
 def test_fallback_skips_unassignable_allowed_person_without_widening_pool():
@@ -178,8 +178,8 @@ def test_fallback_skips_unassignable_allowed_person_without_widening_pool():
 
 
 def test_no_assignable_allowed_person_fails_instead_of_selecting_other_collaborator():
-    github = AssignmentGitHub(assignable=["human-reviewer"])
+    github = AssignmentGitHub(assignable=["human-reviewer", "TTRR"])
 
-    with pytest.raises(RuntimeError, match="kongwoojin, KYM-P, TTRR"):
+    with pytest.raises(RuntimeError, match="kongwoojin, KYM-P, TTRR1007"):
         ownership.find_human_assignee(github, bot_login="autofix[bot]")
-    assert github.looked_up == ["kongwoojin", "KYM-P", "TTRR"]
+    assert github.looked_up == ["kongwoojin", "KYM-P", "TTRR1007"]

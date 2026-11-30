@@ -59,7 +59,7 @@ _HOTFIX_BRANCH = re.compile(
 _BOT_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?")
 _PAGE_SIZE = 100
 _HISTORY_PAGES = 5
-_HUMAN_ASSIGNEES = ("kongwoojin", "KYM-P", "TTRR")
+_HUMAN_ASSIGNEES = ("kongwoojin", "KYM-P", "TTRR1007")
 _MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -236,7 +236,7 @@ def find_human_assignee(
 
     login = _repository_human(github, bot_login)
     if login is None:
-        raise RuntimeError("허용된 담당자 kongwoojin, KYM-P, TTRR 중 배정 가능한 사람을 찾을 수 없습니다.")
+        raise RuntimeError("허용된 담당자 kongwoojin, KYM-P, TTRR1007 중 배정 가능한 사람을 찾을 수 없습니다.")
     return login
 
 
