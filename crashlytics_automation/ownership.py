@@ -57,11 +57,9 @@ _HOTFIX_BRANCH = re.compile(
     rf"hotfix/({'|'.join(map(re.escape, TARGET_BRANCHES))})/crashlytics-([0-9a-f]{{64}})"
 )
 _BOT_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?")
-_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 _PAGE_SIZE = 100
 _HISTORY_PAGES = 5
-_ASSIGNEE_PAGES = 10
-_MAX_AUTHOR_CANDIDATES = 20
+_HUMAN_ASSIGNEES = ("kongwoojin", "KYM-P", "TTRR")
 _MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -208,18 +206,22 @@ def _associated_pulls(github: Any, commit_sha: str) -> list[Mapping[str, Any]]:
 # --- Human assignment -----------------------------------------------------
 
 
+def is_allowed_assignee(login: object) -> bool:
+    return isinstance(login, str) and any(
+        login.casefold() == allowed.casefold() for allowed in _HUMAN_ASSIGNEES
+    )
+
+
 def find_human_assignee(
     github: Any,
     *,
     bot_login: str,
     source: SourceLocation | None = None,
 ) -> str:
-    """Pick a real, assignable human login: blamed author, then history, then repo.
+    """Pick an allowed, assignable human: blamed author, then history, then pool.
 
-    Bots (the configured automation bot, ``[bot]`` accounts, and API ``Bot``
-    accounts) are never assigned. Raises ``RuntimeError`` with a safe reason
-    when no eligible person exists, so the caller retries instead of assigning
-    a fabricated login.
+    Bots and people outside the fixed assignee pool are never selected.
+    Raise when none of the permitted people is assignable; never widen the pool.
     """
     if not isinstance(bot_login, str) or _BOT_LOGIN.fullmatch(bot_login) is None:
         raise ValueError("Invalid bot login")
@@ -234,18 +236,16 @@ def find_human_assignee(
 
     login = _repository_human(github, bot_login)
     if login is None:
-        raise RuntimeError("이 저장소에서 배정 가능한 사람 담당자를 찾을 수 없습니다.")
+        raise RuntimeError("허용된 담당자 kongwoojin, KYM-P, TTRR 중 배정 가능한 사람을 찾을 수 없습니다.")
     return login
 
 
 def _is_human_user(github: Any, login: object, bot_login: str) -> bool:
     """Prove an account is a real human user, not a bot or organization."""
-    if not isinstance(login, str):
+    if not is_allowed_assignee(login):
         return False
     lowered = login.casefold()
     if lowered == bot_login.casefold() or lowered.endswith("[bot]"):
-        return False
-    if _LOGIN.fullmatch(login) is None:
         return False
     payload = github.graphql(USER_QUERY, {"login": login})
     if not _is_mapping(payload):
@@ -293,11 +293,9 @@ def _prior_human_author(github: Any, source: SourceLocation, bot_login: str) -> 
                 continue
             author = commit.get("author")
             login = author.get("login") if _is_mapping(author) else None
-            if not isinstance(login, str) or login in examined:
+            if not is_allowed_assignee(login) or login.casefold() in examined:
                 continue
-            examined.add(login)
-            if len(examined) > _MAX_AUTHOR_CANDIDATES:
-                return None
+            examined.add(login.casefold())
             if _is_eligible_human(github, login, bot_login):
                 return login
         if len(commits) < _PAGE_SIZE:
@@ -317,40 +315,11 @@ def _file_history(github: Any, source: SourceLocation, page: int) -> list[Mappin
 
 
 def _repository_human(github: Any, bot_login: str) -> str | None:
-    """Choose an assignable human owner or collaborator as the last resort."""
-    logins: set[str] = set()
-    for page in range(1, _ASSIGNEE_PAGES + 1):
-        people = _assignee_page(github, page)
-        for person in people:
-            login = person.get("login")
-            if not isinstance(login, str) or person.get("type") != "User":
-                continue
-            lowered = login.casefold()
-            if lowered == bot_login.casefold() or lowered.endswith("[bot]"):
-                continue
-            logins.add(login)
-        if len(people) < _PAGE_SIZE:
-            break
-    # Deterministic order: the repository owner first, then by login.
-    ordered = sorted(
-        logins,
-        key=lambda login: (login.casefold() != OWNER.casefold(), login.casefold(), login),
-    )
+    """Fall back only to the permitted people, in deterministic login order."""
     return next(
-        (
-            login
-            for login in ordered[:_MAX_AUTHOR_CANDIDATES]
-            if _is_eligible_human(github, login, bot_login)
-        ),
+        (login for login in _HUMAN_ASSIGNEES if _is_eligible_human(github, login, bot_login)),
         None,
     )
-
-
-def _assignee_page(github: Any, page: int) -> list[Mapping[str, Any]]:
-    people = github.rest("GET", f"{REPOSITORY_PATH}/assignees?per_page={_PAGE_SIZE}&page={page}")
-    if not isinstance(people, list) or not all(_is_mapping(person) for person in people):
-        raise RuntimeError("GitHub assignee listing failed")
-    return people
 
 
 # --- GitHub reads ---------------------------------------------------------

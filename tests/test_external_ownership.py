@@ -118,3 +118,68 @@ def test_malformed_merged_head_is_not_silently_treated_as_human_origin(monkeypat
     source = SourceLocation(SOURCE_PATH, 1, RELEASE, HEAD, 'autofix[bot]')
     with pytest.raises(RuntimeError, match='publication head'):
         ownership.find_ai_fix_for_line(object(), source, bot_logins=('autofix[bot]',))
+
+
+class AssignmentGitHub:
+    def __init__(self, assignable=(), commits=()):
+        self.assignable = {login.casefold() for login in assignable}
+        self.commits = list(commits)
+        self.looked_up = []
+
+    def graphql(self, query, variables):
+        self.looked_up.append(variables["login"])
+        return {"user": {"__typename": "User"}}
+
+    def rest(self, method, path, body=None):
+        if method == "GET" and "/commits?" in path:
+            return self.commits
+        if method == "GET" and "/assignees/" in path:
+            if path.rsplit("/", 1)[-1].casefold() in self.assignable:
+                return None
+            error = RuntimeError("Not assignable")
+            error.status = 404
+            raise error
+        raise AssertionError(f"Unexpected API call: {method} {path}")
+
+
+@pytest.mark.parametrize("login", ["kongwoojin", "KYM-P", "TTRR", "kYm-p"])
+def test_allowed_blamed_author_remains_preferred_case_insensitively(login):
+    github = AssignmentGitHub(assignable=[login])
+    source = SourceLocation(SOURCE_PATH, 1, RELEASE, HEAD, login)
+
+    assert ownership.find_human_assignee(
+        github, bot_login="autofix[bot]", source=source,
+    ) == login
+
+
+def test_unapproved_authors_do_not_hide_allowed_prior_author_or_consume_candidate_limit():
+    commits = [
+        {"sha": HEAD, "author": {"login": "human-reviewer"}},
+        *[
+            {"sha": f"{index:040x}", "author": {"login": f"other-{index}"}}
+            for index in range(25)
+        ],
+        {"sha": "d" * 40, "author": {"login": "TTRR"}},
+    ]
+    github = AssignmentGitHub(assignable=["kongwoojin", "TTRR"], commits=commits)
+    source = SourceLocation(SOURCE_PATH, 1, RELEASE, HEAD, "human-reviewer")
+
+    assert ownership.find_human_assignee(
+        github, bot_login="autofix[bot]", source=source,
+    ) == "TTRR"
+    assert github.looked_up == ["TTRR"]
+
+
+def test_fallback_skips_unassignable_allowed_person_without_widening_pool():
+    github = AssignmentGitHub(assignable=["human-reviewer", "KYM-P"])
+
+    assert ownership.find_human_assignee(github, bot_login="autofix[bot]") == "KYM-P"
+    assert github.looked_up == ["kongwoojin", "KYM-P"]
+
+
+def test_no_assignable_allowed_person_fails_instead_of_selecting_other_collaborator():
+    github = AssignmentGitHub(assignable=["human-reviewer"])
+
+    with pytest.raises(RuntimeError, match="kongwoojin, KYM-P, TTRR"):
+        ownership.find_human_assignee(github, bot_login="autofix[bot]")
+    assert github.looked_up == ["kongwoojin", "KYM-P", "TTRR"]

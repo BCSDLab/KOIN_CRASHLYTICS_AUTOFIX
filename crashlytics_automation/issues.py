@@ -10,7 +10,7 @@ from urllib.parse import quote
 from .github import OWNER, REPO, REPOSITORY_PATH, comment_once, find_issue, has_comment, issue_marker
 from .investigation_jobs import InvestigationQueue
 from .models import CrashAlert, CrashContext
-from .ownership import find_human_assignee
+from .ownership import find_human_assignee, is_allowed_assignee
 from .privacy import safe_text
 
 MANUAL_MARKER = '<!-- crashlytics-human-only -->'
@@ -22,7 +22,7 @@ FIXED_MARKER = '<!-- crashlytics-fixed-pr:{} -->'
 
 
 def _assignee_section(logins: list[str]) -> str:
-    mentions = ', '.join(f'@{login}' for login in logins) or '없음'
+    mentions = ', '.join(f'@{login}' for login in logins if is_allowed_assignee(login)) or '없음'
     return f'{ASSIGNEE_START}\n### 담당자\n{mentions}\n{ASSIGNEE_END}'
 
 
@@ -360,8 +360,8 @@ def _human_login(assignee: Any, bot_login: str) -> str | None:
     if not isinstance(assignee, dict) or assignee.get('type') != 'User':
         return None
     login = assignee.get('login')
-    if (not isinstance(login, str) or re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?', login) is None
-            or login == bot_login or login.endswith('[bot]')):
+    if (not is_allowed_assignee(login)
+            or login.casefold() == bot_login.casefold() or login.endswith('[bot]')):
         return None
     return login
 
@@ -434,7 +434,7 @@ def report_for_human(github: Any, context: CrashContext, reason: str,
             if assignment_error is not None:
                 _sync_assignee_body(github, root, current, bot_login)
                 raise assignment_error
-            if not isinstance(candidate, str) or candidate == bot_login or candidate.endswith('[bot]'):
+            if not is_allowed_assignee(candidate) or candidate.casefold() == bot_login.casefold():
                 raise ValueError('Manual handoff requires a human assignee')
             login = candidate
             current = github.rest('POST', root + '/assignees', {'assignees': [login]})

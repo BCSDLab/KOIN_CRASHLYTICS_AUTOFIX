@@ -1,5 +1,7 @@
 import copy
 
+import pytest
+
 from crashlytics_automation.github import issue_marker
 from crashlytics_automation.issues import (
     ASSIGNEE_END,
@@ -7,6 +9,7 @@ from crashlytics_automation.issues import (
     MANUAL_MARKER,
     REPORT_END,
     REPORT_START,
+    record_fix_progress,
     report_for_human,
 )
 from crashlytics_automation.models import CrashAlert, CrashContext
@@ -37,6 +40,13 @@ class IssueGitHub:
 
     def rest(self, method, path, body=None):
         body = body or {}
+        if method == "GET" and path.startswith(f"{REPOSITORY_PATH}/assignees/"):
+            return None
+        if method == "POST" and path == f"{REPOSITORY_PATH}/issues/{self.issue['number']}/assignees":
+            self.issue["assignees"].extend(
+                {"login": login, "type": "User"} for login in body["assignees"]
+            )
+            return copy.deepcopy(self.issue)
         if path == f"{REPOSITORY_PATH}/issues/{self.issue['number']}":
             if method == "GET":
                 return copy.deepcopy(self.issue)
@@ -54,11 +64,14 @@ class IssueGitHub:
                 return copy.deepcopy(body)
         raise AssertionError(f"Unexpected API call: {method} {path}")
 
+    def graphql(self, query, variables):
+        return {"user": {"__typename": "User"}}
+
 
 def test_first_and_repeated_handoff_update_one_managed_report_without_comments():
     human_notes = "Please keep this diagnostic note and the attached device details."
     assignee_section = (
-        f"{ASSIGNEE_START}\n### 담당자\n@human-reviewer\n{ASSIGNEE_END}"
+        f"{ASSIGNEE_START}\n### 담당자\n@KYM-P\n{ASSIGNEE_END}"
     )
     fixture = {
         "number": 29,
@@ -69,7 +82,7 @@ def test_first_and_repeated_handoff_update_one_managed_report_without_comments()
             MANUAL_MARKER,
             assignee_section,
         ]),
-        "assignees": [{"login": "human-reviewer", "type": "User"}],
+        "assignees": [{"login": "KYM-P", "type": "User"}],
     }
     github = IssueGitHub(fixture)
     context = CrashContext(ALERT, issue_number=29, evidence={
@@ -83,7 +96,7 @@ def test_first_and_repeated_handoff_update_one_managed_report_without_comments()
     first_body = github.issue["body"]
     second = report_for_human(github, context, "No app source frame was found.", CONFIG)
 
-    assert first == second == {"outcome": "manual", "issueNumber": 29, "login": "human-reviewer"}
+    assert first == second == {"outcome": "manual", "issueNumber": 29, "login": "KYM-P"}
     assert human_notes in github.issue["body"]
     assert "No app source frame was found." in github.issue["body"]
     assert github.issue["body"].count(REPORT_START) == 1
@@ -95,3 +108,54 @@ def test_first_and_repeated_handoff_update_one_managed_report_without_comments()
     assert len(github.body_updates) == 1
     assert github.comment_calls == 0
     assert github.comments == []
+
+
+@pytest.mark.parametrize("update", ["handoff", "progress"])
+def test_managed_mentions_exclude_unapproved_existing_assignees(update):
+    assignees = [
+        {"login": login, "type": "User"}
+        for login in ("human-reviewer", "kongwoojin", "KYM-P", "TTRR")
+    ]
+    github = IssueGitHub({
+        "number": 29,
+        "state": "open",
+        "body": (
+            f"{issue_marker(ALERT.issue_id)}\n\n"
+            f"{ASSIGNEE_START}\n### 담당자\n@human-reviewer\n{ASSIGNEE_END}"
+        ),
+        "assignees": assignees,
+    })
+    context = CrashContext(ALERT, issue_number=29)
+
+    if update == "handoff":
+        result = report_for_human(github, context, "Investigation stopped.", CONFIG)
+        assert result["login"] == "kongwoojin"
+    else:
+        record_fix_progress(github, context, CONFIG)
+
+    assert "@human-reviewer" not in github.issue["body"]
+    assert "@kongwoojin, @KYM-P, @TTRR" in github.issue["body"]
+    assert github.issue["assignees"] == assignees
+    assert github.comment_calls == 0
+
+
+def test_handoff_with_only_unapproved_assignee_selects_allowed_person_without_removal():
+    github = IssueGitHub({
+        "number": 29,
+        "state": "open",
+        "body": issue_marker(ALERT.issue_id),
+        "assignees": [{"login": "human-reviewer", "type": "User"}],
+    })
+
+    result = report_for_human(
+        github, CrashContext(ALERT, issue_number=29), "Investigation stopped.", CONFIG,
+    )
+
+    assert result["login"] == "kongwoojin"
+    assert github.issue["assignees"] == [
+        {"login": "human-reviewer", "type": "User"},
+        {"login": "kongwoojin", "type": "User"},
+    ]
+    assert "@kongwoojin" in github.issue["body"]
+    assert "@human-reviewer" not in github.issue["body"]
+    assert github.comment_calls == 0
