@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-from .config import APP_REPOSITORY, AUTOMATION_REPOSITORY, load_settings
+from .config import APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID, load_settings
 from .github import GitHub, app_client
 
 
@@ -19,6 +19,9 @@ def prepare() -> None:
         "CRASHLYTICS_GITHUB_APP_ID": settings.github_app_id,
         "CRASHLYTICS_GITHUB_INSTALLATION_ID": settings.installation_id,
         "OPENAI_MODEL": settings.model,
+        "AUTOFIX_GITHUB_REPOSITORY": APP_REPOSITORY,
+        "CRASHLYTICS_AUTOMATION_REPOSITORY": AUTOMATION_REPOSITORY,
+        "CRASHLYTICS_BUNDLE_ID": BUNDLE_ID,
     }
     Path(f".env.{settings.project_id}").write_text(
         "".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8",

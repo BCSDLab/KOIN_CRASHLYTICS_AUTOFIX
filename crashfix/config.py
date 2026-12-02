@@ -4,12 +4,11 @@ import os
 import re
 from dataclasses import dataclass
 
-APP_REPOSITORY = "BCSDLab/KOIN_ANDROID"
-AUTOMATION_REPOSITORY = "BCSDLab/KOIN_CRASHLYTICS_AUTOFIX"
 _ENV_KEYS = {
     "CRASHLYTICS_PROJECT_ID", "CRASHLYTICS_APP_ID", "AUTOMATION_SERVICE_ACCOUNT",
     "CRASHLYTICS_AUTOFIX_BOT_LOGIN", "CRASHLYTICS_GITHUB_APP_ID",
     "CRASHLYTICS_GITHUB_INSTALLATION_ID", "OPENAI_MODEL",
+    "AUTOFIX_GITHUB_REPOSITORY", "CRASHLYTICS_AUTOMATION_REPOSITORY", "CRASHLYTICS_BUNDLE_ID",
 }
 
 
@@ -19,6 +18,29 @@ def load_environment() -> None:
             key, value = line.split("=", 1)
             if key in _ENV_KEYS:
                 os.environ[key] = value.strip()
+
+
+def _repository(name: str, default: str) -> str:
+    value = os.environ.get(name, default).strip()
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}", value):
+        raise ValueError(f"Invalid repository configuration: {name}")
+    if value.rsplit("/", 1)[1] in {".", ".."}:
+        raise ValueError(f"Invalid repository configuration: {name}")
+    return value
+
+
+def _bundle_id() -> str:
+    value = os.environ.get("CRASHLYTICS_BUNDLE_ID", "in.koreatech.koin").strip()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", value):
+        raise ValueError("Invalid Android package configuration: CRASHLYTICS_BUNDLE_ID")
+    return value
+
+
+# Resolve targets only after the trusted deployment environment is loaded.
+load_environment()
+APP_REPOSITORY = _repository("AUTOFIX_GITHUB_REPOSITORY", "BCSDLab/KOIN_ANDROID")
+AUTOMATION_REPOSITORY = _repository("CRASHLYTICS_AUTOMATION_REPOSITORY", "BCSDLab/KOIN_CRASHLYTICS_AUTOFIX")
+BUNDLE_ID = _bundle_id()
 
 
 @dataclass(frozen=True)

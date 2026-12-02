@@ -10,7 +10,7 @@ from pathlib import Path
 import requests
 
 from .analysis import analyze, validate_proposal
-from .config import APP_REPOSITORY, load_settings
+from .config import APP_REPOSITORY, BUNDLE_ID, load_settings
 from .evidence import fetch_event
 from .github import GitHubError, app_client
 from .models import Alert
@@ -117,7 +117,7 @@ def run(alert: Alert, settings, *, github=None, logging_session=None, model_sess
         )
         crashlytics_url = (
             f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
-            f"app/android:in.koreatech.koin/issues/{alert.issue_id}"
+            f"app/android:{BUNDLE_ID}/issues/{alert.issue_id}"
         )
         issue = publish_issue(github, alert, proposal, run_url, crashlytics_url=crashlytics_url)
         _checkpoint_issue(alert, issue, issue_out)

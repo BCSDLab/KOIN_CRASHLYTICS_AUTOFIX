@@ -14,9 +14,10 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from .config import BUNDLE_ID
 from .prompts import REPRODUCTION_INSTRUCTIONS
 
-PACKAGE = "in.koreatech.koin"
+PACKAGE = BUNDLE_ID
 MAX_ACTIONS = 24
 MAX_PLAN_MS = 120_000
 MAX_CAPTURE = 8 * 1024 * 1024

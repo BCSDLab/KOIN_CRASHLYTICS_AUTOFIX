@@ -10,7 +10,7 @@ from pathlib import Path
 
 import requests
 
-from .config import APP_REPOSITORY, load_settings
+from .config import APP_REPOSITORY, BUNDLE_ID, load_settings
 from .distribution import ApkUnavailable, download_apk
 from .github import app_client
 from .handoff import seal, seal_logs, unseal, validate_evidence
@@ -59,7 +59,7 @@ def _read_context(work: Path) -> tuple[dict, Alert]:
 
 def _inconclusive(alert: Alert, event: dict, reason: str) -> dict:
     return {"status": "inconclusive", "alert_identity": alert.identity,
-            "event_id": event["eventId"], "package": "in.koreatech.koin",
+            "event_id": event["eventId"], "package": BUNDLE_ID,
             "version": event.get("version", {}), "observation": {},
             "limitations": [reason], "actions_executed": 0}
 
@@ -147,7 +147,7 @@ def report(evidence: Path, result: Path, settings, *, operation: str, publicatio
     if operation == "notify":
         run_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
         crash_url = (f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
-                     f"app/android:in.koreatech.koin/issues/{alert.issue_id}")
+                     f"app/android:{BUNDLE_ID}/issues/{alert.issue_id}")
         outcome = notify(requests.Session(), os.environ.get("SLACK_BOT_TOKEN", ""),
                          os.environ.get("SLACK_CHANNEL_ID", ""), alert, event, reproduction, run_url, crash_url)
         _summary("## 재현 Slack 알림\n\n결과: `" + outcome["status"] + "`\n\n"

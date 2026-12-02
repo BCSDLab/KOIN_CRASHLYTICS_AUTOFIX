@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+env:
+  AUTOFIX_GITHUB_REPOSITORY: ${{ vars.AUTOFIX_GITHUB_REPOSITORY || 'BCSDLab/KOIN_ANDROID' }}
+  CRASHLYTICS_AUTOMATION_REPOSITORY: ${{ github.repository }}
+  CRASHLYTICS_BUNDLE_ID: ${{ vars.CRASHLYTICS_BUNDLE_ID || 'in.koreatech.koin' }}
+
 concurrency:
   group: crashlytics-${{ fromJSON(inputs.alert).issue_id }}-${{ fromJSON(inputs.alert).app_version }}
   cancel-in-progress: false
@@ -24,6 +29,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          repository: ${{ vars.AUTOFIX_WORKER_REPOSITORY || github.repository }}
+          ref: ${{ vars.AUTOFIX_WORKER_REF || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -56,6 +63,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          repository: ${{ vars.AUTOFIX_WORKER_REPOSITORY || github.repository }}
+          ref: ${{ vars.AUTOFIX_WORKER_REF || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -107,6 +116,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          repository: ${{ vars.AUTOFIX_WORKER_REPOSITORY || github.repository }}
+          ref: ${{ vars.AUTOFIX_WORKER_REF || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -192,6 +203,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          repository: ${{ vars.AUTOFIX_WORKER_REPOSITORY || github.repository }}
+          ref: ${{ vars.AUTOFIX_WORKER_REF || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -224,6 +237,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          repository: ${{ vars.AUTOFIX_WORKER_REPOSITORY || github.repository }}
+          ref: ${{ vars.AUTOFIX_WORKER_REF || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -259,6 +274,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          repository: ${{ vars.AUTOFIX_WORKER_REPOSITORY || github.repository }}
+          ref: ${{ vars.AUTOFIX_WORKER_REF || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
