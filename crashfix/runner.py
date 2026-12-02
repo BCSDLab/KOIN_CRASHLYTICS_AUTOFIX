@@ -9,12 +9,12 @@ from pathlib import Path
 
 import requests
 
-from .analysis import analyze
+from .analysis import analyze, validate_proposal
 from .config import APP_REPOSITORY, load_settings
 from .evidence import fetch_event
 from .github import GitHubError, app_client
 from .models import Alert
-from .publish import publish, resume_publication
+from .publish import publish, publish_issue, resume_publication
 from .source import RepositorySources
 from .handoff import seal, unseal, validate_evidence
 
@@ -72,12 +72,24 @@ def collect(alert: Alert, settings, *, github=None, logging_session=None) -> dic
     }, alert)
 
 
-def run(alert: Alert, settings, *, github=None, logging_session=None, model_session=None, run_url="", evidence=None) -> dict:
+def _checkpoint_issue(alert: Alert, issue: dict, destination: Path | None) -> None:
+    if destination is None:
+        return
+    seal({"alert_identity": alert.identity, "issue": issue}, destination, purpose="issue")
+    print("GitHub 원인 분석 이슈: " + issue["url"])
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            summary.write("## 원인 분석 이슈\n\n" + issue["url"] + "\n\n"
+                          "수정안 검증·PR 게시와 별도로 이 분석 이슈는 보존합니다.\n\n")
+
+
+def run(alert: Alert, settings, *, github=None, logging_session=None, model_session=None, run_url="", evidence=None, issue_out=None) -> dict:
     if alert.app_id != settings.app_id:
         raise ValueError("Alert does not belong to the configured Firebase app")
-    github = github or app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    github = github or app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write", "issues": "write"})
     resumed = resume_publication(github, alert, run_url)
     if resumed is not None:
+        _checkpoint_issue(alert, resumed["issue"], issue_out)
         return resumed
     bundle = validate_evidence(evidence, alert) if evidence is not None else collect(
         alert, settings, github=github, logging_session=logging_session,
@@ -103,12 +115,15 @@ def run(alert: Alert, settings, *, github=None, logging_session=None, model_sess
             model_session or requests.Session(), os.environ["CRASHLYTICS_OPENAI_API_KEY"],
             settings.model, safe_alert, safe_event, sources,
         )
+        crashlytics_url = (
+            f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
+            f"app/android:in.koreatech.koin/issues/{alert.issue_id}"
+        )
+        issue = publish_issue(github, alert, proposal, run_url, crashlytics_url=crashlytics_url)
+        _checkpoint_issue(alert, issue, issue_out)
+        validate_proposal(proposal, production)
         return publish(
-            github, alert, proposal, production_sha, run_url,
-            crashlytics_url=(
-                f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
-                f"app/android:in.koreatech.koin/issues/{alert.issue_id}"
-            ),
+            github, alert, proposal, production_sha, run_url, crashlytics_url=crashlytics_url, issue=issue,
         )
 
 
@@ -119,6 +134,7 @@ def main() -> int:
     evidence_args.add_argument("--evidence-out", type=Path)
     evidence_args.add_argument("--evidence-in", type=Path)
     parser.add_argument("--publication-out", type=Path)
+    parser.add_argument("--issue-out", type=Path)
     args = parser.parse_args()
     if not args.alert:
         parser.error("--alert or CRASHLYTICS_ALERT is required")
@@ -133,7 +149,7 @@ def main() -> int:
         print("Collected one occurrence for independent proposal and AVD jobs")
         return 0
     evidence = unseal(args.evidence_in, purpose="evidence") if args.evidence_in else None
-    result = run(alert, settings, run_url=run_url, evidence=evidence)
+    result = run(alert, settings, run_url=run_url, evidence=evidence, issue_out=args.issue_out)
     if args.publication_out:
         seal({"alert_identity": alert.identity, "publication": result}, args.publication_out, purpose="publication")
     print(json.dumps(result, ensure_ascii=False))

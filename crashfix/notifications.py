@@ -7,6 +7,7 @@ import requests
 
 from .github import GitHubError
 from .reproduction import event_fingerprint, verify_report
+from .publish import validate_issue
 
 LABEL = 'high priority'
 TARGETS = ('production', 'develop')
@@ -106,6 +107,22 @@ def promote(github, alert, event, report, publication) -> dict:
         if LABEL not in {label['name'] for label in pr['labels']}:
             github.rest('POST', root + f"/issues/{pr['number']}/labels", {'labels': [LABEL]})
     return _result('promoted', pull_requests=prs)
+
+
+def promote_issue(github, alert, event, report, issue) -> dict:
+    if verify_report(alert, event, report) is not True:
+        return {'status': 'not_reproduced'}
+    current = validate_issue(github, alert, issue)
+    labels = current.get('labels', [])
+    if (not isinstance(labels, list)
+            or any(not isinstance(label, dict) or not isinstance(label.get('name'), str) for label in labels)):
+        raise ValueError('Invalid analyzed issue labels')
+    root = '/repos/' + github.repository
+    if not _label(github, root):
+        return _result('label_conflict')
+    if LABEL not in {label['name'] for label in labels}:
+        github.rest('POST', root + f"/issues/{issue['number']}/labels", {'labels': [LABEL]})
+    return _result('promoted', issue=issue)
 
 
 def _links(alert, run_url, crashlytics_url):

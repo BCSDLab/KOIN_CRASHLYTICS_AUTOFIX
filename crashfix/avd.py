@@ -15,7 +15,7 @@ from .distribution import ApkUnavailable, download_apk
 from .github import app_client
 from .handoff import seal, seal_logs, unseal, validate_evidence
 from .models import Alert
-from .notifications import notify, promote
+from .notifications import notify, promote, promote_issue
 from .reproduction import create_plan, reproduce, verify_report
 from .source import RepositorySources
 
@@ -138,7 +138,7 @@ def seal_result(work: Path) -> dict:
     return report
 
 
-def report(evidence: Path, result: Path, settings, *, operation: str, publication: Path | None = None) -> dict:
+def report(evidence: Path, result: Path, settings, *, operation: str, publication: Path | None = None, issue: Path | None = None) -> dict:
     bundle = validate_evidence(unseal(evidence, purpose="evidence"))
     alert, event = Alert.from_input(bundle["alert"]), bundle["event"]
     if alert.app_id != settings.app_id:
@@ -155,6 +155,19 @@ def report(evidence: Path, result: Path, settings, *, operation: str, publicatio
         if outcome["status"] not in {"sent", "not_configured", "not_reproduced"}:
             raise RuntimeError("Slack notification failed: " + outcome["status"])
         return outcome
+    if operation == "promote-issue":
+        if issue is None:
+            raise ValueError("Issue priority requires the analyzed issue artifact")
+        recorded = unseal(issue, purpose="issue")
+        if recorded.get("alert_identity") != alert.identity:
+            raise ValueError("Analyzed issue belongs to another alert")
+        github = app_client(settings, APP_REPOSITORY, {"issues": "write"})
+        outcome = promote_issue(github, alert, event, reproduction, recorded.get("issue"))
+        _summary("## 원인 분석 이슈 우선순위\n\n결과: `" + outcome["status"] + "`\n\n"
+                 "수정 PR 게시 실패와 무관하게 동일 오류가 재현된 분석 이슈에 `high priority`를 추가합니다.")
+        if outcome["status"] == "label_conflict":
+            raise RuntimeError("Issue priority label conflicts with an existing label")
+        return outcome
     if operation != "promote" or publication is None:
         raise ValueError("Priority reporting requires a publication artifact")
     published = unseal(publication, purpose="publication")
@@ -170,20 +183,23 @@ def report(evidence: Path, result: Path, settings, *, operation: str, publicatio
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "replay", "seal", "notify", "promote"))
+    parser.add_argument("operation", choices=("prepare", "replay", "seal", "notify", "promote", "promote-issue"))
     parser.add_argument("--work", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--result", type=Path)
     parser.add_argument("--publication", type=Path)
+    parser.add_argument("--issue", type=Path)
     args = parser.parse_args()
     if args.operation in {"prepare", "replay", "seal"} and args.work is None:
         parser.error("--work is required")
-    if args.operation in {"prepare", "notify", "promote"} and args.evidence is None:
+    if args.operation in {"prepare", "notify", "promote", "promote-issue"} and args.evidence is None:
         parser.error("--evidence is required")
-    if args.operation in {"notify", "promote"} and args.result is None:
+    if args.operation in {"notify", "promote", "promote-issue"} and args.result is None:
         parser.error("--result is required")
     if args.operation == "promote" and args.publication is None:
         parser.error("--publication is required")
+    if args.operation == "promote-issue" and args.issue is None:
+        parser.error("--issue is required")
     if args.operation == "prepare":
         prepare(args.evidence, args.work, load_settings())
     elif args.operation == "replay":
@@ -191,7 +207,8 @@ def main() -> int:
     elif args.operation == "seal":
         seal_result(args.work)
     else:
-        report(args.evidence, args.result, load_settings(), operation=args.operation, publication=args.publication)
+        report(args.evidence, args.result, load_settings(), operation=args.operation,
+               publication=args.publication, issue=args.issue)
     return 0
 
 

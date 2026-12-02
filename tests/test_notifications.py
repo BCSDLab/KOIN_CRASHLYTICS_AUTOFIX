@@ -8,8 +8,9 @@ import requests
 
 from crashfix.github import GitHubError
 from crashfix.models import Alert
-from crashfix.notifications import notify, promote
+from crashfix.notifications import notify, promote, promote_issue
 from crashfix.reproduction import event_fingerprint, verify_report
+from crashfix.publish import PublicationError, issue_marker
 
 
 ALERT = Alert('native-issue', '1:123:android:abc', '5.2.5', 'delivery',
@@ -72,6 +73,11 @@ class GitHub:
         self.label = {'name': 'high priority', 'color': '123456', 'description': 'User metadata'}
         self.create_error = None
         self.commit = {'sha': HEAD, 'author': {'login': self.bot_login}, 'committer': {'login': self.bot_login}}
+        self.issue = {
+            'number': 31, 'html_url': 'https://github.com/example/app/issues/31', 'state': 'open',
+            'user': {'login': self.bot_login}, 'body': issue_marker(ALERT) + '\n원인 분석',
+            'labels': [{'name': 'bug'}, {'name': 'existing-user-label'}],
+        }
         self.prs = {
             number: {'number': number, 'html_url': f'https://github.com/example/app/pull/{number}',
                      'state': 'open', 'user': {'login': self.bot_login},
@@ -86,6 +92,13 @@ class GitHub:
         root = '/repos/' + self.repository
         assert path.startswith(root + '/')
         route = path[len(root):]
+        if method == 'GET' and route == '/issues/31':
+            return deepcopy(self.issue)
+        if method == 'POST' and route == '/issues/31/labels':
+            assert body == {'labels': ['high priority']}
+            assert {'name': 'high priority'} not in self.issue['labels']
+            self.issue['labels'].append({'name': 'high priority'})
+            return deepcopy(self.issue['labels'])
         if method == 'GET' and route.startswith('/pulls/'):
             number = int(route.split('/')[-1])
             if number not in self.prs:
@@ -413,3 +426,39 @@ def test_actual_different_observed_error_is_not_high_priority(evidence, publicat
     assert promote(github, ALERT, event, report, publication) == {'status': 'not_reproduced'}
     assert notify(session, TOKEN, CHANNEL, ALERT, event, report, RUN, CRASH) == {'status': 'not_reproduced'}
     assert github.calls == [] and session.calls == []
+
+
+def test_reproduced_analysis_issue_is_high_priority_without_any_pr(evidence):
+    event, report = evidence
+    github = GitHub()
+    issue = {'number': 31, 'url': 'https://github.com/example/app/issues/31'}
+    for _ in range(2):
+        result = promote_issue(github, ALERT, event, report, issue)
+        assert result['status'] == 'promoted' and result['priority'] == 'high'
+    assert github.issue['labels'] == [
+        {'name': 'bug'}, {'name': 'existing-user-label'}, {'name': 'high priority'}]
+    assert github.issue['state'] == 'open'
+    assert not any('/pulls/' in path for _, path, _ in github.calls)
+
+
+@pytest.mark.parametrize('change', ['foreign_author', 'different_crash', 'pull_request'])
+def test_priority_cannot_seize_an_unrelated_or_non_issue_target(evidence, change):
+    event, report = evidence
+    github = GitHub()
+    if change == 'foreign_author':
+        github.issue['user']['login'] = 'human-maintainer'
+    elif change == 'different_crash':
+        github.issue['body'] = 'Unrelated issue'
+    else:
+        github.issue['pull_request'] = {'url': 'https://api.github.com/repos/example/app/pulls/31'}
+    with pytest.raises(PublicationError):
+        promote_issue(github, ALERT, event, report, {'number': 31, 'url': 'https://github.com/example/app/issues/31'})
+    assert all(method == 'GET' for method, _, _ in github.calls)
+
+
+def test_non_reproduced_error_does_not_promote_analysis_issue(evidence):
+    event, report = evidence
+    report['status'] = 'inconclusive'
+    github = GitHub()
+    assert promote_issue(github, ALERT, event, report, {'number': 31, 'url': 'https://github.com/example/app/issues/31'}) == {'status': 'not_reproduced'}
+    assert not github.calls

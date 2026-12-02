@@ -53,12 +53,14 @@ class Logging:
 
 
 class Model:
-    def __init__(self): self.requests = []
+    def __init__(self, value=None):
+        self.requests = []
+        self.value = proposal() if value is None else value
     def post(self, url, **kwargs):
         assert url == "https://api.openai.com/v1/responses"
         self.requests.append(kwargs["json"])
         return Response({"status": "completed", "output": [{"type": "message", "content": [
-            {"type": "output_text", "text": json.dumps(proposal())}]}]})
+            {"type": "output_text", "text": json.dumps(self.value)}]}]})
 
 
 def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkeypatch):
@@ -66,6 +68,8 @@ def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkey
     github, logging, model = GitHub(), Logging(), Model()
     result = runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
     assert set(result["pull_requests"]) == {"production", "develop"}
+    assert result["issue"]["url"] == f"https://github.com/example/app/issues/{result['issue']['number']}"
+    assert len(github.issues) == 1
     assert len(model.requests) == 1 and logging.calls == 1
     evidence = json.loads(model.requests[0]["input"][0]["content"])
     assert evidence["event"]["eventId"] == "occurrence"
@@ -74,7 +78,7 @@ def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkey
     assert evidence["event"]["_source_revisions"]["release_mapping_confirmed"] is False
     assert "private-user" not in json.dumps(evidence) and "private-token" not in json.dumps(evidence)
     posts = [body for method, path, body in github.calls if method == "POST" and path.endswith("/pulls")]
-    assert all(not body["draft"] and TEST in body["body"] for body in posts)
+    assert all(not body["draft"] and TEST in body["body"] and f"#{result['issue']['number']}" in body["body"] for body in posts)
     assert not any("/merge" in path for _, path, _ in github.calls)
 
 
@@ -88,10 +92,50 @@ def test_interrupted_second_pr_resumes_without_logging_or_model_recharge(monkeyp
     result = runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
     assert set(result["pull_requests"]) == {"production", "develop"}
     assert len(model.requests) == logging.calls == 1
-    writes = [(method, path) for method, path, _ in github.calls[before:] if method != "GET"]
-    assert writes == [("POST", "/repos/example/app/pulls")]
+    assert len(github.issues) == 1
+    assert all(result["issue"]["url"] in issue["html_url"] for issue in github.issues.values())
+    assert not any(method in {"PATCH", "PUT", "DELETE"} and "/pulls/" in path for method, path, _ in github.calls[before:])
 
 
 def test_foreign_app_is_rejected_before_any_external_work():
     with pytest.raises(ValueError, match="Firebase app"):
         runner.run(ALERT, SimpleNamespace(app_id="other"), github=object())
+
+
+@pytest.mark.parametrize("invalid", ["empty_patch", "unsafe_path", "missing_preservation"])
+def test_completed_cause_issue_survives_invalid_fix_draft(tmp_path, monkeypatch, invalid):
+    from crashfix.analysis import AnalysisError
+    from crashfix.handoff import unseal
+    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "isolated-api-key")
+    monkeypatch.setenv("CRASHLYTICS_GITHUB_APP_PRIVATE_KEY", "isolated-encryption-key")
+    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
+    value = proposal()
+    if invalid == "empty_patch":
+        value["files"] = []
+    elif invalid == "unsafe_path":
+        value["files"][0]["path"] = "../outside.kt"
+    else:
+        value["preserved_behaviors"] = []
+    github, model = GitHub(), Model(value)
+    checkpoint = tmp_path / "issue.enc"
+    with pytest.raises(AnalysisError):
+        runner.run(ALERT, SETTINGS, github=github, logging_session=Logging(), model_session=model,
+                   run_url=RUN, issue_out=checkpoint)
+    assert len(github.issues) == 1 and not github.prs and github.ref is None
+    created = next(iter(github.issues.values()))
+    assert value["cause"] in created["body"] and value["solution"] in created["body"]
+    recorded = unseal(checkpoint, purpose="issue")
+    assert recorded["issue"]["number"] == created["number"]
+    assert recorded["alert_identity"] == ALERT.identity
+    assert len(model.requests) == 1
+
+
+def test_missing_cause_does_not_create_a_fake_analysis_issue(monkeypatch):
+    from crashfix.analysis import AnalysisError
+    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "isolated-api-key")
+    value = proposal()
+    value["cause"] = ""
+    github = GitHub()
+    with pytest.raises(AnalysisError):
+        runner.run(ALERT, SETTINGS, github=github, logging_session=Logging(), model_session=Model(value), run_url=RUN)
+    assert not github.issues and not github.prs

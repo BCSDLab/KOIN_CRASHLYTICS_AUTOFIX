@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .models import Alert
 
 _MAX_BYTES = 32 * 1024 * 1024
-_PURPOSES = {"evidence", "publication", "reproduction", "device-logs"}
+_PURPOSES = {"evidence", "issue", "publication", "reproduction", "device-logs"}
 
 
 def _cipher(purpose: str, run_id: str | None):

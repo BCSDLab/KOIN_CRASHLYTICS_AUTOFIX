@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from crashfix.analysis import AnalysisError, analyze, validate_proposal
+from crashfix.analysis import AnalysisError, analyze, validate_analysis, validate_proposal
 
 
 SOURCE = 'app/src/main/java/example/Counter.kt'
@@ -190,13 +190,50 @@ def test_malformed_arrays_fail_explicitly():
         validate_proposal(value)
 
 
-def test_empty_patch_fails_without_fallback_or_second_generation(tmp_path, alert):
+@pytest.mark.parametrize(('field', 'invalid'), [
+    ('files', []),
+    ('files', 'not an array'),
+    ('files', [{'path': '../app/src/main/Counter.kt', 'content': 'class Counter {}'}]),
+    ('regression_tests', []),
+    ('regression_tests', [{'path': TEST, 'behavior': ''}]),
+    ('preserved_behaviors', []),
+])
+def test_completed_analysis_survives_invalid_patch_without_second_generation(tmp_path, alert, field, invalid):
     value = proposal()
-    value['files'] = []
+    value[field] = invalid
     session = Session([inspection(), answer(value)])
-    with pytest.raises(AnalysisError, match='required'):
-        analyze(session, 'key', 'model', alert, {}, Sources(tmp_path))
+    result = analyze(session, 'key', 'model', alert, {}, Sources(tmp_path))
+    assert result == value
+    assert result['cause'] == proposal()['cause']
+    assert validate_analysis(result) is result
+    with pytest.raises(AnalysisError):
+        validate_proposal(result, tmp_path)
     assert len(session.calls) == 2
+
+
+@pytest.mark.parametrize(('field', 'invalid'), [
+    ('cause', ''),
+    ('cause', None),
+    ('cause', {'unsupported': 'report'}),
+    ('title', 42),
+    ('solution', ' '),
+    ('uncertainties', 'unknown'),
+    ('uncertainties', [None]),
+    ('preserved_behaviors', False),
+])
+def test_malformed_cause_report_rejected_before_returning_draft(tmp_path, alert, field, invalid):
+    value = proposal()
+    value[field] = invalid
+    session = Session([answer(value)])
+    with pytest.raises(AnalysisError):
+        analyze(session, 'key', 'model', alert, {}, Sources(tmp_path))
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize('value', [None, [], {}, {'cause': 'unsupported report'}])
+def test_analysis_requires_complete_report_structure(value):
+    with pytest.raises(AnalysisError, match='fields'):
+        validate_analysis(value)
 
 
 def test_output_budget_fails_without_retry(tmp_path, alert, monkeypatch):

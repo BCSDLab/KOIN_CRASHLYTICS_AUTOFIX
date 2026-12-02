@@ -6,6 +6,7 @@ from crashfix import avd, handoff, runner
 from crashfix.distribution import ApkUnavailable
 from test_handoff import key
 from test_runner import ALERT, SETTINGS, GitHub, Logging, Model, RUN
+from test_notifications import ALERT as REPLAY_ALERT, GitHub as PriorityGitHub, evidence as reproduced_evidence
 
 
 def evidence(tmp_path):
@@ -54,3 +55,22 @@ def test_forged_status_without_observed_original_error_is_not_published(tmp_path
     with pytest.raises(ValueError, match="unverified"):
         avd.seal_result(work)
     assert not (work / "reproduction.enc").exists()
+
+
+def test_encrypted_issue_checkpoint_can_be_prioritized_without_publication_artifact(tmp_path, monkeypatch, key, reproduced_evidence):
+    event, reproduced = reproduced_evidence
+    bundle = {
+        "alert": json.loads(REPLAY_ALERT.to_json()), "event": event,
+        "production_sha": "1" * 40, "release_sha": None,
+    }
+    evidence_path, result_path, issue_path = (tmp_path / name for name in ("evidence.enc", "reproduction.enc", "issue.enc"))
+    issue = {"number": 31, "url": "https://github.com/example/app/issues/31"}
+    handoff.seal(bundle, evidence_path, purpose="evidence")
+    handoff.seal(reproduced, result_path, purpose="reproduction")
+    handoff.seal({"alert_identity": REPLAY_ALERT.identity, "issue": issue}, issue_path, purpose="issue")
+    github = PriorityGitHub()
+    monkeypatch.setattr(avd, "app_client", lambda *args, **kwargs: github)
+    result = avd.report(evidence_path, result_path, SETTINGS, operation="promote-issue", issue=issue_path)
+    assert result["status"] == "promoted" and result["priority"] == "high"
+    assert {"name": "high priority"} in github.issue["labels"]
+    assert not any("/pulls/" in path for _, path, _ in github.calls)

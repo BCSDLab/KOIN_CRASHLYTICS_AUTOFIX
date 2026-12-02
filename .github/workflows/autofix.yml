@@ -50,6 +50,8 @@ jobs:
     needs: collect
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      issue_published: ${{ steps.issue.outputs.published }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,7 +65,7 @@ jobs:
         with:
           name: crash-evidence
           path: ${{ runner.temp }}/evidence
-      - name: Analyze and publish ordinary production and develop PRs without waiting for AVD
+      - name: Analyze cause, publish its issue, then publish the paired fix PRs
         env:
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
@@ -71,7 +73,24 @@ jobs:
           CRASHLYTICS_ALERT: ${{ inputs.alert }}
         run: |
           python -m crashfix.runner --evidence-in "$RUNNER_TEMP/evidence/evidence.enc" \
-            --publication-out "$RUNNER_TEMP/publication.enc"
+            --publication-out "$RUNNER_TEMP/publication.enc" --issue-out "$RUNNER_TEMP/issue.enc"
+      - name: Record the analyzed issue even if the patch or PR publication failed
+        if: always()
+        id: issue
+        run: |
+          if test -f "$RUNNER_TEMP/issue.enc"; then
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.issue.outputs.published == 'true' }}
+        with:
+          name: crash-issue
+          path: ${{ runner.temp }}/issue.enc
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - uses: actions/upload-artifact@v4
         with:
           name: crash-publication
@@ -230,3 +249,37 @@ jobs:
           python -m crashfix.avd promote --evidence "$RUNNER_TEMP/evidence/evidence.enc" \
             --result "$RUNNER_TEMP/reproduction/reproduction.enc" \
             --publication "$RUNNER_TEMP/publication/publication.enc"
+
+  prioritize-issue:
+    needs: [propose, reproduce]
+    if: ${{ !cancelled() && needs.propose.outputs.issue_published == 'true' && needs.reproduce.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-evidence
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-reproduction
+          path: ${{ runner.temp }}/reproduction
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-issue
+          path: ${{ runner.temp }}/issue
+      - name: Prioritize the analyzed issue independently of fix PR success
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+        run: |
+          python -m crashfix.avd promote-issue --evidence "$RUNNER_TEMP/evidence/evidence.enc" \
+            --result "$RUNNER_TEMP/reproduction/reproduction.enc" --issue "$RUNNER_TEMP/issue/issue.enc"
