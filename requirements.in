@@ -1,0 +1,4 @@
+firebase-functions>=0.4.3,<1
+google-auth>=2,<3
+requests>=2.32,<3
+PyJWT[crypto]>=2.10,<3

@@ -1,0 +1,43 @@
+name: Crashlytics Autofix
+
+on:
+  workflow_dispatch:
+    inputs:
+      alert:
+        description: Crashlytics alert JSON dispatched by Cloud Functions
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crashlytics-${{ fromJSON(inputs.alert).issue_id }}-${{ fromJSON(inputs.alert).app_version }}
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Install trusted worker
+        run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - name: Authenticate Cloud Logging reads
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+      - name: Analyze the event and publish source plus regression tests
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+          CRASHLYTICS_OPENAI_API_KEY: ${{ secrets.CRASHLYTICS_OPENAI_API_KEY }}
+          CRASHLYTICS_ALERT: ${{ inputs.alert }}
+        run: python -m crashfix.runner

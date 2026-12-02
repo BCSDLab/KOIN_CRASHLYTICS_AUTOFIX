@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+import requests
+
+from .analysis import analyze
+from .config import APP_REPOSITORY, load_settings
+from .evidence import fetch_event
+from .github import GitHubError, app_client
+from .models import Alert
+from .publish import publish, resume_publication
+from .source import RepositorySources
+
+
+_PRIVATE_KEYS = {"user", "installationuuid", "sessionid", "crashlyticssessionid", "userid", "user_id",
+                 "email", "phone", "password", "authorization", "access_token", "refresh_token", "cookie"}
+
+
+def scrub(value):
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items() if key.casefold() not in _PRIVATE_KEYS}
+    if isinstance(value, list):
+        return [scrub(item) for item in value]
+    if isinstance(value, str):
+        value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", value)
+        value = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[EMAIL]", value)
+        value = re.sub(r"(?i)((?:access_token|refresh_token|password|api_key|token)[=:]\s*)[^\s&;,]+", r"\1[REDACTED]", value)
+        return value
+    return value
+
+
+def _release_sha(github, version: str) -> str | None:
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?", version):
+        return None
+    try:
+        ref = github.rest("GET", f"/repos/{github.repository}/git/ref/tags/v{version}")["object"]
+    except GitHubError as error:
+        if error.status == 404:
+            return None
+        raise
+    for _ in range(8):
+        if ref["type"] == "commit":
+            return ref["sha"]
+        if ref["type"] != "tag":
+            raise ValueError("Release tag does not resolve to a commit")
+        ref = github.rest("GET", f"/repos/{github.repository}/git/tags/{ref['sha']}")["object"]
+    raise ValueError("Release tag chain exceeds limit")
+
+
+def run(alert: Alert, settings, *, github=None, logging_session=None, model_session=None, run_url="") -> dict:
+    if alert.app_id != settings.app_id:
+        raise ValueError("Alert does not belong to the configured Firebase app")
+    github = github or app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    resumed = resume_publication(github, alert, run_url)
+    if resumed is not None:
+        return resumed
+    if logging_session is None:
+        import google.auth
+        from google.auth.transport.requests import AuthorizedSession
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/logging.read"])
+        logging_session = AuthorizedSession(credentials)
+    event = fetch_event(logging_session, settings.project_id, alert)
+    production_sha = github.rest("GET", f"/repos/{github.repository}/git/ref/heads/production")["object"]["sha"]
+    version = event.get("version", {}).get("displayVersion") or alert.app_version
+    release_sha = _release_sha(github, version)
+    with tempfile.TemporaryDirectory(prefix="crashlytics-proposal-") as temporary:
+        root = Path(temporary)
+        production = root / "production"
+        github.checkout(production_sha, production)
+        release = None
+        if release_sha == production_sha:
+            release = production
+        elif release_sha is not None:
+            release = root / "release"
+            github.checkout(release_sha, release)
+        sources = RepositorySources(production, release)
+        safe_event = scrub(event)
+        safe_event["_source_revisions"] = {"production": production_sha, "release": release_sha,
+                                            "release_mapping_confirmed": release_sha is not None}
+        safe_alert = Alert.from_input(scrub(json.loads(alert.to_json())))
+        proposal = analyze(
+            model_session or requests.Session(), os.environ["CRASHLYTICS_OPENAI_API_KEY"],
+            settings.model, safe_alert, safe_event, sources,
+        )
+        return publish(
+            github, alert, proposal, production_sha, run_url,
+            crashlytics_url=(
+                f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
+                f"app/android:in.koreatech.koin/issues/{alert.issue_id}"
+            ),
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Analyze one Crashlytics event and open paired fix PRs; never merge.")
+    parser.add_argument("--alert", default=os.environ.get("CRASHLYTICS_ALERT"))
+    args = parser.parse_args()
+    if not args.alert:
+        parser.error("--alert or CRASHLYTICS_ALERT is required")
+    settings = load_settings()
+    run_url = (
+        f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+        if os.environ.get("GITHUB_RUN_ID") else ""
+    )
+    result = run(Alert.from_input(args.alert), settings, run_url=run_url)
+    print(json.dumps(result, ensure_ascii=False))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            summary.write("## Crashlytics 수정 초안\n\n자동 머지는 사용하지 않습니다. 앱 CI에서 회귀 테스트 결과를 확인하세요.\n\n")
+            for branch, pull in result["pull_requests"].items():
+                summary.write(f"- {branch}: {pull['url']}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

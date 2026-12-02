@@ -1,0 +1,78 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: Deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+      CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: |
+          python -m venv venv
+          venv/bin/pip install --disable-pip-version-check --require-hashes -r requirements.txt -r requirements-test.txt
+      - name: Verify pipeline regression tests
+        run: |
+          docker run --rm --network none -v "$PWD/.github/workflows:/work/.github/workflows:ro" -w /work \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -shellcheck= -pyflakes= .github/workflows/*.yml
+          venv/bin/python -m pytest -q tests
+      - name: Write minimal runtime configuration
+        run: venv/bin/python -m crashfix.deployment prepare
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+          project_id: ${{ env.GOOGLE_CLOUD_PROJECT }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Verify Logging and GitHub access without starting analysis
+        run: venv/bin/python -m crashfix.deployment preflight
+      - name: Retire legacy scheduled workers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: venv/bin/python -m crashfix.deployment retire-workflows
+      - name: Pause legacy merge delivery
+        run: |
+          set -euo pipefail
+          gcloud tasks queues list --location us-central1 --format=json > /tmp/legacy-queues.json
+          if jq -e '.[] | select(.name | endswith("/mergeCrashlyticsFix"))' /tmp/legacy-queues.json >/dev/null; then
+            gcloud tasks queues pause mergeCrashlyticsFix --location us-central1 --quiet
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Deploy direct alert dispatch and remove obsolete task handlers
+        run: npx --yes firebase-tools@15.35.0 deploy --only functions:crashlytics-issues --force --non-interactive --project "$GOOGLE_CLOUD_PROJECT"
+      - name: Preserve private alert invocation and remove obsolete queues
+        run: |
+          set -euo pipefail
+          for service in crashlyticsnewfatal crashlyticsnewnonfatal crashlyticsnewanr crashlyticsregression crashlyticsvelocity; do
+            gcloud run services add-iam-policy-binding "$service" --region us-east1 \
+              --member="serviceAccount:$AUTOMATION_SERVICE_ACCOUNT" --role=roles/run.invoker --quiet
+          done
+          gcloud tasks queues list --location us-central1 --format=json > /tmp/legacy-queues.json
+          for queue in generateCrashlyticsFix mergeCrashlyticsFix; do
+            if jq -e --arg name "/$queue" '.[] | select(.name | endswith($name))' /tmp/legacy-queues.json >/dev/null; then
+              gcloud tasks queues delete "$queue" --location us-central1 --quiet
+            fi
+          done
