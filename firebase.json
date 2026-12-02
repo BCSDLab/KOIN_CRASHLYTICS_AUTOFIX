@@ -1,1 +1,1 @@
-{"functions":[{"source":".","codebase":"crashlytics-issues","runtime":"python313","ignore":[".git",".github",".venv","venv","tests","**/__pycache__/**",".pytest_cache",".env*","gha-creds-*.json","TROUBLESHOOTING.md","requirements-test*","*.in"]}]}
+{"functions":[{"source":".","codebase":"crashlytics-issues","runtime":"python313","ignore":[".git",".github",".venv","venv","tests","**/__pycache__/**",".pytest_cache",".env*","gha-creds-*.json","TROUBLESHOOTING.md","requirements-test*","requirements-avd*","*.in"]}]}

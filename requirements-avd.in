@@ -1,0 +1,3 @@
+-c requirements.txt
+frida==17.30.0
+frida-tools>=14,<16

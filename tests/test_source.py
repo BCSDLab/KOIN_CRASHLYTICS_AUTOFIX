@@ -370,3 +370,16 @@ def test_trace_lookup_bound_preserves_all_frame_records(tmp_path, monkeypatch):
     result = RepositorySources(production, None).trace(crash(*[frame(file="Missing.kt") for _ in range(5)]))
     assert len(result["frames"]) == 5
     assert all("lookup limit" in item["notes"][0] for item in result["frames"][2:])
+
+
+def test_read_existing_maestro_navigation_without_exposing_hidden_credentials(tmp_path):
+    production = tmp_path / "production"
+    flow = ".maestro/common/launch_home.yaml"
+    put(production, flow, "appId: in.koreatech.koin\n---\n- tapOn: 홈\n")
+    put(production, ".maestro/.env", "USER_PASSWORD=private")
+    sources = RepositorySources(production, None)
+    assert "tapOn: 홈" in sources.read("production", flow)
+    assert flow in sources.list_files("production")
+    assert ".maestro/.env" not in sources.list_files("production")
+    with pytest.raises(SourceError):
+        sources.read("production", ".maestro/.env")

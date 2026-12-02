@@ -56,7 +56,7 @@ def _parts(path: str) -> tuple[str, ...]:
         if (lowered in _PRIVATE_PARTS or lowered in _PRIVATE_NAMES
                 or lowered.startswith((".env.", "credentials.", "secrets.", "service-account", "service_account"))
                 or lowered.endswith(_PRIVATE_SUFFIXES)
-                or (part.startswith(".") and part not in {".github", ".gitignore", ".editorconfig"})):
+                or (part.startswith(".") and part not in {".github", ".maestro", ".gitignore", ".editorconfig"})):
             raise SourceError("Private or unsupported repository path")
     return parts
 

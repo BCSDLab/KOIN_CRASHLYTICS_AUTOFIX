@@ -32,13 +32,14 @@ def preflight() -> None:
     import google.auth
     from google.auth.transport.requests import AuthorizedSession
     settings = load_settings()
-    app = app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    app = app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write", "issues": "write"})
     for branch in ("production", "develop"):
         app.rest("GET", f"/repos/{APP_REPOSITORY}/git/ref/heads/{branch}")
     automation = app_client(settings, AUTOMATION_REPOSITORY, {"actions": "write"})
     automation.rest("GET", f"/repos/{AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml")
-    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/logging.read"])
-    response = AuthorizedSession(credentials).post(
+    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    session = AuthorizedSession(credentials)
+    response = session.post(
         "https://logging.googleapis.com/v2/entries:list",
         json={"resourceNames": [f"projects/{settings.project_id}"], "pageSize": 1,
               "filter": f'logName="projects/{settings.project_id}/logs/firebasecrashlytics.googleapis.com%2Fevents"'},
@@ -48,6 +49,14 @@ def preflight() -> None:
         raise RuntimeError(f"Cloud Logging read preflight failed (HTTP {response.status_code})")
     print("GitHub repository access, workflow dispatch scope and Cloud Logging read permission verified")
     print("Crashlytics log entries available:", bool(response.json().get("entries")))
+    project_number = settings.app_id.split(":")[1]
+    releases = session.get(
+        f"https://firebaseappdistribution.googleapis.com/v1/projects/{project_number}/apps/{settings.app_id}/releases",
+        params={"pageSize": 1}, timeout=30,
+    )
+    if releases.status_code != 200:
+        raise RuntimeError(f"Original APK read preflight failed (HTTP {releases.status_code})")
+    print("App Distribution original binary read permission verified")
 
 
 def retire_workflows() -> None:

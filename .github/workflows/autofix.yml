@@ -16,8 +16,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  propose:
+  collect:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+      - name: Read one occurrence for both independent branches
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+          CRASHLYTICS_ALERT: ${{ inputs.alert }}
+        run: python -m crashfix.runner --evidence-out "$RUNNER_TEMP/evidence.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crash-evidence
+          path: ${{ runner.temp }}/evidence.enc
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  propose:
+    needs: collect
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -28,16 +58,175 @@ jobs:
         with:
           python-version: '3.13'
           cache: pip
-      - name: Install trusted worker
-        run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
-      - name: Authenticate Cloud Logging reads
-        uses: google-github-actions/auth@v3
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - uses: actions/download-artifact@v4
         with:
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
-      - name: Analyze the event and publish source plus regression tests
+          name: crash-evidence
+          path: ${{ runner.temp }}/evidence
+      - name: Analyze and publish ordinary production and develop PRs without waiting for AVD
         env:
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
           CRASHLYTICS_OPENAI_API_KEY: ${{ secrets.CRASHLYTICS_OPENAI_API_KEY }}
           CRASHLYTICS_ALERT: ${{ inputs.alert }}
-        run: python -m crashfix.runner
+        run: |
+          python -m crashfix.runner --evidence-in "$RUNNER_TEMP/evidence/evidence.enc" \
+            --publication-out "$RUNNER_TEMP/publication.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crash-publication
+          path: ${{ runner.temp }}/publication.enc
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  reproduce:
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-avd.txt
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt -r requirements-avd.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-evidence
+          path: ${{ runner.temp }}/evidence
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+      - name: Retrieve the original APK and plan from the recorded breadcrumbs
+        id: prepare
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+          CRASHLYTICS_OPENAI_API_KEY: ${{ secrets.CRASHLYTICS_OPENAI_API_KEY }}
+        run: |
+          python -m crashfix.avd prepare --evidence "$RUNNER_TEMP/evidence/evidence.enc" \
+            --work "$RUNNER_TEMP/reproduction"
+      - name: Download the pinned observation server
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            https://github.com/frida/frida/releases/download/17.30.0/frida-server-17.30.0-android-x86_64.xz \
+            --output "$RUNNER_TEMP/frida-server.xz"
+          printf '%s  %s\n' 332f2ecba26e7498a3fa1f4553b55db4ae4e5e62a42616c8515e68154064db27 \
+            "$RUNNER_TEMP/frida-server.xz" | sha256sum --check
+          xz --decompress --stdout "$RUNNER_TEMP/frida-server.xz" > "$RUNNER_TEMP/frida-server"
+      - name: Enable KVM access
+        if: steps.prepare.outputs.ready == 'true'
+        run: sudo chmod 666 /dev/kvm
+      - name: Replay on an isolated AVD and observe the real exception
+        if: steps.prepare.outputs.ready == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ steps.prepare.outputs.api_level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          avd-name: crash-reproduction
+          emulator-port: 5554
+          emulator-boot-timeout: 180
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: |
+            adb -s emulator-5554 root
+            adb -s emulator-5554 wait-for-device
+            adb -s emulator-5554 push "$RUNNER_TEMP/frida-server" /data/local/tmp/crashfix-observer
+            adb -s emulator-5554 shell chmod 700 /data/local/tmp/crashfix-observer
+            adb -s emulator-5554 shell '/data/local/tmp/crashfix-observer >/data/local/tmp/crashfix-observer.log 2>&1 &'
+            python -m crashfix.avd replay --work "$RUNNER_TEMP/reproduction"
+      - name: Seal the result and private device evidence
+        if: always()
+        env:
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+        run: |
+          if test -f "$RUNNER_TEMP/reproduction/context.json"; then
+            python -m crashfix.avd seal --work "$RUNNER_TEMP/reproduction"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crash-reproduction
+          path: |
+            ${{ runner.temp }}/reproduction/reproduction.enc
+            ${{ runner.temp }}/reproduction/device-logs.enc
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  notify:
+    needs: reproduce
+    if: ${{ !cancelled() && needs.reproduce.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-evidence
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-reproduction
+          path: ${{ runner.temp }}/reproduction
+      - name: Notify verified reproduction or explicitly report missing Slack configuration
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+        run: |
+          python -m crashfix.avd notify --evidence "$RUNNER_TEMP/evidence/evidence.enc" \
+            --result "$RUNNER_TEMP/reproduction/reproduction.enc"
+
+  prioritize:
+    needs: [propose, reproduce]
+    if: ${{ !cancelled() && needs.propose.result == 'success' && needs.reproduce.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-evidence
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-reproduction
+          path: ${{ runner.temp }}/reproduction
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-publication
+          path: ${{ runner.temp }}/publication
+      - name: Add high priority only to this reproduced issue's paired PRs
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+        run: |
+          python -m crashfix.avd promote --evidence "$RUNNER_TEMP/evidence/evidence.enc" \
+            --result "$RUNNER_TEMP/reproduction/reproduction.enc" \
+            --publication "$RUNNER_TEMP/publication/publication.enc"

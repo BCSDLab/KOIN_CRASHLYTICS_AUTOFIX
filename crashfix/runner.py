@@ -16,6 +16,7 @@ from .github import GitHubError, app_client
 from .models import Alert
 from .publish import publish, resume_publication
 from .source import RepositorySources
+from .handoff import seal, unseal, validate_evidence
 
 
 _PRIVATE_KEYS = {"user", "installationuuid", "sessionid", "crashlyticssessionid", "userid", "user_id",
@@ -53,13 +54,10 @@ def _release_sha(github, version: str) -> str | None:
     raise ValueError("Release tag chain exceeds limit")
 
 
-def run(alert: Alert, settings, *, github=None, logging_session=None, model_session=None, run_url="") -> dict:
+def collect(alert: Alert, settings, *, github=None, logging_session=None) -> dict:
     if alert.app_id != settings.app_id:
         raise ValueError("Alert does not belong to the configured Firebase app")
-    github = github or app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
-    resumed = resume_publication(github, alert, run_url)
-    if resumed is not None:
-        return resumed
+    github = github or app_client(settings, APP_REPOSITORY, {"contents": "read"})
     if logging_session is None:
         import google.auth
         from google.auth.transport.requests import AuthorizedSession
@@ -68,7 +66,24 @@ def run(alert: Alert, settings, *, github=None, logging_session=None, model_sess
     event = fetch_event(logging_session, settings.project_id, alert)
     production_sha = github.rest("GET", f"/repos/{github.repository}/git/ref/heads/production")["object"]["sha"]
     version = event.get("version", {}).get("displayVersion") or alert.app_version
-    release_sha = _release_sha(github, version)
+    return validate_evidence({
+        "alert": json.loads(alert.to_json()), "event": scrub(event), "production_sha": production_sha,
+        "release_sha": _release_sha(github, version),
+    }, alert)
+
+
+def run(alert: Alert, settings, *, github=None, logging_session=None, model_session=None, run_url="", evidence=None) -> dict:
+    if alert.app_id != settings.app_id:
+        raise ValueError("Alert does not belong to the configured Firebase app")
+    github = github or app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    resumed = resume_publication(github, alert, run_url)
+    if resumed is not None:
+        return resumed
+    bundle = validate_evidence(evidence, alert) if evidence is not None else collect(
+        alert, settings, github=github, logging_session=logging_session,
+    )
+    event = bundle["event"]
+    production_sha, release_sha = bundle["production_sha"], bundle["release_sha"]
     with tempfile.TemporaryDirectory(prefix="crashlytics-proposal-") as temporary:
         root = Path(temporary)
         production = root / "production"
@@ -100,6 +115,10 @@ def run(alert: Alert, settings, *, github=None, logging_session=None, model_sess
 def main() -> int:
     parser = argparse.ArgumentParser(description="Analyze one Crashlytics event and open paired fix PRs; never merge.")
     parser.add_argument("--alert", default=os.environ.get("CRASHLYTICS_ALERT"))
+    evidence_args = parser.add_mutually_exclusive_group()
+    evidence_args.add_argument("--evidence-out", type=Path)
+    evidence_args.add_argument("--evidence-in", type=Path)
+    parser.add_argument("--publication-out", type=Path)
     args = parser.parse_args()
     if not args.alert:
         parser.error("--alert or CRASHLYTICS_ALERT is required")
@@ -108,7 +127,15 @@ def main() -> int:
         f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
         if os.environ.get("GITHUB_RUN_ID") else ""
     )
-    result = run(Alert.from_input(args.alert), settings, run_url=run_url)
+    alert = Alert.from_input(args.alert)
+    if args.evidence_out:
+        seal(collect(alert, settings), args.evidence_out, purpose="evidence")
+        print("Collected one occurrence for independent proposal and AVD jobs")
+        return 0
+    evidence = unseal(args.evidence_in, purpose="evidence") if args.evidence_in else None
+    result = run(alert, settings, run_url=run_url, evidence=evidence)
+    if args.publication_out:
+        seal({"alert_identity": alert.identity, "publication": result}, args.publication_out, purpose="publication")
     print(json.dumps(result, ensure_ascii=False))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
