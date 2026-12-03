@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import re
@@ -37,6 +38,10 @@ class GitHub:
         self.calls = []
         self.ref = None
         self.commit = None
+        self.note_refs = {}
+        self.note_commit = None
+        self.note_tree = None
+        self.note_content = None
         self.prs = {}
         self.issues = {}
         self.fail_develop_once = False
@@ -56,6 +61,16 @@ class GitHub:
             if not self.ref:
                 raise NotFound()
             return {'object': {'sha': self.ref}}
+        if method == 'GET' and route.startswith('/git/matching-refs/'):
+            prefix = 'refs/' + route.removeprefix('/git/matching-refs/')
+            return deepcopy([{'ref': name, 'object': {'sha': sha, 'type': 'commit'}}
+                             for name, sha in self.note_refs.items() if name.startswith(prefix)])
+        if method == 'GET' and route == '/commits/' + '3' * 40:
+            return deepcopy(self.note_commit)
+        if method == 'GET' and route == '/git/trees/notes-tree':
+            return {'tree': deepcopy(self.note_tree), 'truncated': False}
+        if method == 'GET' and route == '/git/blobs/' + '4' * 40:
+            return {'encoding': 'base64', 'content': base64.b64encode(self.note_content.encode()).decode()}
         if method == 'GET' and route == '/commits/' + HEAD:
             return deepcopy(self.commit)
         if method == 'GET' and route == '/git/commits/' + PARENT:
@@ -63,14 +78,32 @@ class GitHub:
         if method == 'GET' and route == '/git/trees/parent-tree?recursive=1':
             return {'tree': deepcopy(self.tree), 'truncated': False}
         if method == 'POST' and route == '/git/trees':
+            if 'base_tree' not in body:
+                assert len(body['tree']) == 1
+                entry = body['tree'][0]
+                self.note_content = entry['content']
+                self.note_tree = [{k: v for k, v in entry.items() if k != 'content'} | {'sha': '4' * 40}]
+                return {'sha': 'notes-tree'}
             assert body['base_tree'] == 'parent-tree'
             assert {x['path'] for x in body['tree']} == {SOURCE, TEST}
             return {'sha': 'new-tree'}
         if method == 'POST' and route == '/git/commits':
+            if body['tree'] == 'notes-tree':
+                self.note_commit = {'author': {'login': self.bot_login}, 'committer': {'login': self.bot_login},
+                                    'parents': [{'sha': sha} for sha in body['parents']],
+                                    'commit': {'message': body['message'], 'tree': {'sha': 'notes-tree'}}}
+                return {'sha': '3' * 40}
             assert body['parents'] == [PARENT]
-            self.commit = {'author': {'login': self.bot_login}, 'committer': {'login': self.bot_login}, 'parents': [{'sha': PARENT}], 'commit': {'message': body['message']}}
+            self.commit = {'author': {'login': self.bot_login}, 'committer': {'login': 'web-flow'},
+                           'parents': [{'sha': PARENT}], 'commit': {'message': body['message'],
+                           'verification': {'verified': True, 'reason': 'valid'}}}
             return {'sha': HEAD}
         if method == 'POST' and route == '/git/refs':
+            if body['ref'].startswith('refs/notes/'):
+                assert body['ref'] not in self.note_refs, 'Checkpoint refs are immutable'
+                assert body['sha'] == '3' * 40
+                self.note_refs[body['ref']] = body['sha']
+                return {'object': {'sha': body['sha']}}
             assert self.ref is None
             assert body['sha'] == HEAD
             self.ref = HEAD
@@ -153,18 +186,28 @@ def test_publishes_analyzed_issue_before_same_production_head_paired_prs(alert):
     assert set(result['pull_requests']) == {'production', 'develop'}
     issue = github.issues[result['issue']['number']]
     assert issue['state'] == 'open' and issue['labels'] == [{'name': 'bug'}]
-    assert all(text in issue['body'] for text in (proposal()['cause'], proposal()['solution'], proposal()['uncertainties'][0], proposal()['preserved_behaviors'][0], alert.app_version, alert.app_id, alert.issue_id, CRASH, RUN))
+    assert all(text in issue['body'] for text in (proposal()['cause'], proposal()['solution'], proposal()['uncertainties'][0], alert.app_version, alert.app_id, alert.issue_id, CRASH, RUN))
     posts = [body for method, path, body in github.calls if method == 'POST' and path.endswith('/pulls')]
     assert {p['base'] for p in posts} == {'production', 'develop'}
     assert len({p['head'] for p in posts}) == 1
-    assert all('아직 관찰하지 않았습니다' in p['body'] and TEST in p['body'] and RUN in p['body'] and result['issue']['url'] in p['body'] for p in posts)
+    assert all(TEST in p['body'] and RUN in p['body'] and result['issue']['url'] in p['body'] for p in posts)
     assert all(not re_auto_close(p['body'], result['issue']['number']) for p in posts)
     writes = [path for method, path, _ in github.calls if method != 'GET']
     assert writes[0] == '/repos/example/app/issues'
     assert not any(any(word in path for word in ('/merge', '/check-runs', '/status', '/actions', '/comments')) for _, path, _ in github.calls)
     assert not any(method in ('PATCH', 'PUT', 'DELETE') for method, _, _ in github.calls)
-    metadata = json.loads(github.commit['commit']['message'].split(CURRENT_MARKER)[1])
-    assert metadata['issue'] == result['issue']
+    assert github.commit['commit']['message'] == proposal()['title'] + '\n\nRefs #' + str(result['issue']['number'])
+    note_message = github.note_commit['commit']['message']
+    assert len(note_message) < 80 and len(note_message.splitlines()) == 1
+    assert '{' not in note_message and proposal()['cause'] not in note_message
+    assert set(github.note_refs) == {'refs/notes/crashlytics-autofix/' + alert.identity}
+    assert github.note_tree[0]['path'] == result['head_sha']
+    assert github.note_commit['parents'] == [{'sha': result['head_sha']}]
+    app_tree = next(body for method, path, body in github.calls
+                    if method == 'POST' and path.endswith('/git/trees') and 'base_tree' in body)
+    assert {entry['path'] for entry in app_tree['tree']} == {SOURCE, TEST}
+    ref_writes = [body['ref'] for method, path, body in github.calls if method == 'POST' and path.endswith('/git/refs')]
+    assert ref_writes == ['refs/notes/crashlytics-autofix/' + alert.identity, 'refs/heads/' + result['branch']]
 
 
 def re_auto_close(body, number):
@@ -224,7 +267,6 @@ def test_complete_analysis_issue_survives_missing_patch_preservation_contracts(a
     value = proposal()
     value['preserved_behaviors'] = []
     issue = cause_issue(github, alert, value)
-    assert '보존할 동작의 계약이 아직 분석에 기재되지 않았습니다' in github.issues[issue['number']]['body']
     before = len(github.calls)
     with pytest.raises(AnalysisError):
         publish(github, alert, value, PARENT, RUN, crashlytics_url=CRASH, issue=issue)
@@ -403,9 +445,9 @@ def test_public_prose_redacts_credentials_and_unapproved_mentions_in_issue_and_p
     github = GitHub()
     value = proposal()
     value['cause'] = 'Contact victim@example.com @outsider @kongwoojin @KYM-P @TTRR1007 Bearer supersecret ghp_abcdef12345'
-    value['solution'] += ' token=privatevalue'
+    value['solution'] += ' token=privatevalue @kongwoojin @KYM-P @TTRR1007'
     result = publish_fix(github, alert, value)
-    texts = [github.commit['commit']['message'], github.issues[result['issue']['number']]['body'], *(pr['body'] for pr in github.prs.values())]
+    texts = [github.issues[result['issue']['number']]['body'], *(pr['body'] for pr in github.prs.values())]
     for text in texts:
         assert all(secret not in text for secret in ('victim@example.com', '@outsider', 'supersecret', 'ghp_abcdef12345', 'privatevalue'))
         assert all(allowed in text for allowed in ('@kongwoojin', '@KYM-P', '@TTRR1007'))
@@ -430,7 +472,7 @@ def test_missing_branch_returns_none_without_writes(alert):
     assert all(method == 'GET' for method, _, _ in github.calls)
 
 
-def test_branch_only_interruption_recovers_from_commit_message(alert):
+def test_branch_only_interruption_recovers_from_checkpoint(alert):
     github = GitHub()
     original = github.rest
     def interrupt_first_pr(method, path, body=None):
@@ -472,7 +514,8 @@ def test_foreign_existing_pr_is_not_modified(alert):
 def test_authoritative_crashlytics_link_is_published_and_recovered(alert):
     github = GitHub()
     result = publish_fix(github, alert)
-    assert CRASH in github.commit['commit']['message']
+    assert CRASH in github.issues[result['issue']['number']]['body']
+    assert all(CRASH in pr['body'] for pr in github.prs.values())
     assert resume_publication(github, alert, RUN)['issue'] == result['issue']
 
 
@@ -557,6 +600,162 @@ def test_legacy_recovery_without_authoritative_native_link_fails_explicitly(aler
     assert all(method == 'GET' for method, _, _ in github.calls[before:])
 
 
+def test_persisted_v2_record_resumes_without_rewriting_commit_or_prs(alert):
+    github = GitHub()
+    result = publish_fix(github, alert)
+    metadata = json.loads(github.note_content)
+    github.commit['commit']['message'] = metadata['title'] + '\n\n' + CURRENT_MARKER + json.dumps(metadata)
+    github.note_refs.clear()
+    old_commit, old_prs = deepcopy(github.commit), deepcopy(github.prs)
+    before = len(github.calls)
+    assert resume_publication(github, alert, RUN) == result
+    assert github.commit == old_commit and github.prs == old_prs
+    assert all(method == 'GET' for method, _, _ in github.calls[before:])
+
+
+def test_checkpoint_interruption_restores_branch_without_rebuilding_patch(alert):
+    github = GitHub()
+    original = github.rest
+    def interrupt_branch(method, path, body=None):
+        if method == 'POST' and path.endswith('/git/refs') and body['ref'].startswith('refs/heads/'):
+            raise RuntimeError('interrupted before application branch')
+        return original(method, path, body)
+    github.rest = interrupt_branch
+    with pytest.raises(RuntimeError, match='application branch'):
+        publish_fix(github, alert)
+    assert github.note_refs and github.ref is None and not github.prs
+    old_note = deepcopy((github.note_refs, github.note_commit, github.note_content))
+    github.rest = original
+    before = len(github.calls)
+    result = resume_publication(github, alert, RUN)
+    assert result['head_sha'] == HEAD and set(result['pull_requests']) == {'production', 'develop'}
+    assert (github.note_refs, github.note_commit, github.note_content) == old_note
+    assert [path for method, path, _ in github.calls[before:] if method != 'GET'] == [
+        '/repos/example/app/git/refs', '/repos/example/app/pulls', '/repos/example/app/pulls',
+    ]
+
+
+@pytest.mark.parametrize('tamper', [
+    'note_owner', 'note_committer', 'note_parent', 'extra_note', 'note_path', 'note_mode',
+    'identity', 'parent', 'issue', 'extra_field', 'unsafe_body', 'app_message',
+])
+def test_checkpoint_tampering_fails_read_only_before_branch_restoration(alert, tamper):
+    github = GitHub()
+    publish_fix(github, alert)
+    github.ref = None
+    github.prs.clear()
+    metadata = json.loads(github.note_content)
+    if tamper == 'note_owner':
+        github.note_commit['author']['login'] = 'human'
+    elif tamper == 'note_committer':
+        github.note_commit['committer']['login'] = 'human'
+    elif tamper == 'note_parent':
+        github.note_commit['parents'] = [{'sha': PARENT}]
+    elif tamper == 'extra_note':
+        github.note_tree.append(dict(github.note_tree[0], path='5' * 40))
+    elif tamper == 'note_path':
+        github.note_tree[0]['path'] = PARENT
+    elif tamper == 'note_mode':
+        github.note_tree[0]['mode'] = '120000'
+    elif tamper == 'identity':
+        metadata['identity'] = 'b' * 64
+    elif tamper == 'parent':
+        metadata['production_sha'] = '5' * 40
+    elif tamper == 'issue':
+        metadata['issue'] = {'number': 99, 'url': 'https://github.com/example/app/issues/99'}
+    elif tamper == 'extra_field':
+        metadata['extra'] = 'not part of the record'
+    elif tamper == 'unsafe_body':
+        metadata['body'] += '\nBearer private-credential'
+    else:
+        github.commit['commit']['message'] += '\nUnrecorded changes'
+    github.note_content = json.dumps(metadata)
+    before = len(github.calls)
+    with pytest.raises(PublicationError):
+        resume_publication(github, alert, RUN)
+    assert github.ref is None and not github.prs
+    assert all(method == 'GET' for method, _, _ in github.calls[before:])
+
+
+def test_checkpoint_native_issue_tampering_does_not_restore_branch(alert):
+    github = GitHub()
+    result = publish_fix(github, alert)
+    github.ref = None
+    github.issues[result['issue']['number']]['user']['login'] = 'human'
+    before = len(github.calls)
+    with pytest.raises(PublicationError, match='bot-owned'):
+        resume_publication(github, alert, RUN)
+    assert github.ref is None
+    assert all(method == 'GET' for method, _, _ in github.calls[before:])
+
+
+def test_checkpoint_does_not_overwrite_different_application_head(alert):
+    github = GitHub()
+    publish_fix(github, alert)
+    github.ref = '5' * 40
+    before = len(github.calls)
+    with pytest.raises(PublicationError, match='refusing overwrite'):
+        resume_publication(github, alert, RUN)
+    assert github.ref == '5' * 40
+    assert all(method == 'GET' for method, _, _ in github.calls[before:])
+
+
+def test_matching_ref_prefix_is_not_accepted_as_exact_checkpoint(alert):
+    github = GitHub()
+    github.note_refs['refs/notes/crashlytics-autofix/' + alert.identity + '-other'] = '3' * 40
+    assert resume_publication(github, alert, RUN) is None
+    assert all(method == 'GET' for method, _, _ in github.calls)
+
+
+def test_concurrent_checkpoint_creation_reuses_immutable_winner(alert):
+    winner = GitHub()
+    winning_proposal = proposal()
+    winning_proposal['solution'] = 'Winning immutable callback solution.'
+    publish_fix(winner, alert, winning_proposal)
+    winner.ref = None
+    winner.prs.clear()
+    github = GitHub()
+    original = github.rest
+    class Conflict(RuntimeError):
+        status = 422
+    def race_checkpoint(method, path, body=None):
+        if method == 'POST' and path.endswith('/git/refs') and body['ref'].startswith('refs/notes/'):
+            github.note_refs = deepcopy(winner.note_refs)
+            github.note_commit = deepcopy(winner.note_commit)
+            github.note_tree = deepcopy(winner.note_tree)
+            github.note_content = winner.note_content
+            github.commit = deepcopy(winner.commit)
+            raise Conflict('Another invocation won')
+        return original(method, path, body)
+    github.rest = race_checkpoint
+    result = publish_fix(github, alert)
+    assert result['head_sha'] == HEAD
+    assert github.note_content == winner.note_content
+    assert all(winning_proposal['solution'] in pr['body'] for pr in github.prs.values())
+    assert not any(method in ('PATCH', 'PUT', 'DELETE') for method, _, _ in github.calls)
+
+
+@pytest.mark.parametrize('foreign', [False, True])
+def test_concurrent_branch_creation_never_overwrites_existing_head(alert, foreign):
+    github = GitHub()
+    original = github.rest
+    class Conflict(RuntimeError):
+        status = 422
+    def race_branch(method, path, body=None):
+        if method == 'POST' and path.endswith('/git/refs') and body['ref'].startswith('refs/heads/'):
+            github.ref = '5' * 40 if foreign else HEAD
+            raise Conflict('Branch appeared concurrently')
+        return original(method, path, body)
+    github.rest = race_branch
+    if foreign:
+        with pytest.raises(PublicationError, match='refusing overwrite'):
+            publish_fix(github, alert)
+        assert github.ref == '5' * 40 and not github.prs
+    else:
+        assert set(publish_fix(github, alert)['pull_requests']) == {'production', 'develop'}
+    assert not any(method in ('PATCH', 'PUT', 'DELETE') for method, _, _ in github.calls)
+
+
 def test_large_repository_history_cannot_hide_existing_bot_analysis_issue(alert):
     github = GitHub()
     issue = cause_issue(github, alert)
@@ -569,3 +768,26 @@ def test_large_repository_history_cannot_hide_existing_bot_analysis_issue(alert)
     assert cause_issue(github, alert) == issue
     assert len(github.issues) == 1002
     assert all(record['body'] == 'Unrelated human investigation' for number, record in github.issues.items() if number != issue['number'])
+
+
+def test_detailed_evidence_is_collapsed_on_issue_not_duplicated_into_prs(alert):
+    github = GitHub()
+    value = proposal()
+    summary = 'Disposing the counter leaves a live callback.'
+    evidence = '- Source evidence: Counter.kt:42 unregisters the wrong consumer.'
+    value['cause'] = summary + '\n\n' + evidence
+    result = publish_fix(github, alert, value)
+    body = github.issues[result['issue']['number']]['body']
+    visible, _, folded = body.partition('<details>')
+    detail, _, _ = folded.partition('</details>')
+    assert summary in visible and evidence not in visible
+    assert evidence in detail and value['uncertainties'][0] in detail
+    for pr in github.prs.values():
+        assert summary not in pr['body'] and evidence not in pr['body']
+        assert value['uncertainties'][0] not in pr['body']
+        assert value['solution'] in pr['body'] and value['preserved_behaviors'][0] in pr['body']
+        opening, _, tests = pr['body'].partition('<details>')
+        assert TEST not in opening and TEST in tests
+    calls = len(github.calls)
+    assert resume_publication(github, alert, RUN) == result
+    assert all(method == 'GET' for method, _, _ in github.calls[calls:])

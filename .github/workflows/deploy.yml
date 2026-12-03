@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'BCSDLab/KOIN_CRASHLYTICS_AUTOFIX' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -38,6 +38,17 @@ jobs:
             rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
             -shellcheck= -pyflakes= .github/workflows/*.yml
           venv/bin/python -m pytest -q tests
+      - name: Require the BCSD production target
+        run: |
+          venv/bin/python - <<'PY'
+          from crashfix.config import APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID, load_settings
+          settings = load_settings()
+          actual = (settings.project_id, APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID)
+          expected = ("kap-chat", "BCSDLab/KOIN_ANDROID", "BCSDLab/KOIN_CRASHLYTICS_AUTOFIX", "in.koreatech.koin")
+          if actual != expected:
+              raise RuntimeError("Deployment target is not the approved BCSD production profile")
+          print("Production target verified:", ", ".join(actual))
+          PY
       - name: Write minimal runtime configuration
         run: venv/bin/python -m crashfix.deployment prepare
       - uses: google-github-actions/auth@v3
@@ -61,6 +72,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Synchronize the production capture credential
+        run: printf '%s' "$CRASHLYTICS_GITHUB_APP_PRIVATE_KEY" | npx --yes firebase-tools@15.35.0 functions:secrets:set CRASHLYTICS_GITHUB_APP_PRIVATE_KEY --project "$GOOGLE_CLOUD_PROJECT" --non-interactive
       - name: Deploy direct alert dispatch and remove obsolete task handlers
         run: npx --yes firebase-tools@15.35.0 deploy --only functions:crashlytics-issues --force --non-interactive --project "$GOOGLE_CLOUD_PROJECT"
       - name: Preserve private alert invocation and remove obsolete queues
@@ -75,4 +88,22 @@ jobs:
             if jq -e --arg name "/$queue" '.[] | select(.name | endswith($name))' /tmp/legacy-queues.json >/dev/null; then
               gcloud tasks queues delete "$queue" --location us-central1 --quiet
             fi
+          done
+      - name: Inspect deployed production alert bindings without starting analysis
+        run: |
+          set -euo pipefail
+          for function in crashlyticsNewFatal crashlyticsNewNonfatal crashlyticsNewAnr crashlyticsRegression crashlyticsVelocity; do
+            gcloud functions describe "$function" --gen2 --region us-east1 --format=json |
+              jq '{
+                name, state,
+                uri: .serviceConfig.uri,
+                environment: (.serviceConfig.environmentVariables | {
+                  CRASHLYTICS_PROJECT_ID, CRASHLYTICS_APP_ID,
+                  AUTOFIX_GITHUB_REPOSITORY, CRASHLYTICS_AUTOMATION_REPOSITORY, CRASHLYTICS_BUNDLE_ID
+                }),
+                secret_names: [.serviceConfig.secretEnvironmentVariables[]?.key],
+                event_type: .eventTrigger.eventType,
+                event_filters: .eventTrigger.eventFilters,
+                retry_policy: .eventTrigger.retryPolicy
+              }'
           done

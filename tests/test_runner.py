@@ -7,6 +7,7 @@ from crashfix import runner
 from crashfix.github import GitHubError
 from crashfix.models import Alert
 from test_publish import GitHub as PublicationGitHub, PARENT, RUN, SOURCE, TEST, proposal
+from test_analysis import usage
 
 
 ALERT = Alert("issue", "1:123:android:abc", "5.2.5", "delivery", "2026-12-02T04:44:11Z", "Crash", "", "nonfatal")
@@ -40,12 +41,20 @@ class Logging:
     def post(self, url, **kwargs):
         assert url == "https://logging.googleapis.com/v2/entries:list"
         self.calls += 1
+        if "device_logs" in kwargs["json"]["filter"]:
+            return Response({"entries": [{
+                "logName": "projects/kap-chat/logs/firebasecrashlytics.googleapis.com%2Fdevice_logs",
+                "resource": {"type": "firebasecrashlytics.googleapis.com/App", "labels": {"app_id": ALERT.app_id}},
+                "jsonPayload": {"eventId": "occurrence", "sessionId": "native-session",
+                    "breadcrumb": {"title": f"event-{n}", "eventTime": f"2026-12-01T04:28:{n + 10:02d}Z",
+                        "params": {"screen_name": "ShopActivity", "email": "private@example.com",
+                                   "access_token": "private-token"}}},
+            } for n in range(13)]})
         return Response({"entries": [{"jsonPayload": {
-            "name": f"projects/kap-chat/apps/{ALERT.app_id}/events/occurrence", "eventId": "occurrence",
+            "name": f"projects/kap-chat/apps/{ALERT.app_id}/events/sdk-session_occurrence", "eventId": "occurrence",
             "receivedTime": "2026-12-02T04:44:10Z", "eventTime": "2026-12-01T04:28:36Z",
             "issue": {"id": "issue"}, "version": {"displayVersion": "5.2.5"},
-            "breadcrumbs": [{"name": f"event-{n}", "params": {"screen_name": "ShopActivity",
-                                "email": "private@example.com", "access_token": "private-token"}} for n in range(13)],
+            "sessionId": "native-session",
             "exceptions": [{"type": "IllegalStateException", "frames": [{"file": "Counter.kt", "line": 1,
                                "symbol": "Counter.value", "owner": "DEVELOPER"}]}],
             "user": {"id": "private-user"},
@@ -59,7 +68,7 @@ class Model:
     def post(self, url, **kwargs):
         assert url == "https://api.openai.com/v1/responses"
         self.requests.append(kwargs["json"])
-        return Response({"status": "completed", "output": [{"type": "message", "content": [
+        return Response({"status": "completed", "usage": usage(), "output": [{"type": "message", "content": [
             {"type": "output_text", "text": json.dumps(self.value)}]}]})
 
 
@@ -70,11 +79,12 @@ def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkey
     assert set(result["pull_requests"]) == {"production", "develop"}
     assert result["issue"]["url"] == f"https://github.com/example/app/issues/{result['issue']['number']}"
     assert len(github.issues) == 1
-    assert len(model.requests) == 1 and logging.calls == 1
+    assert len(model.requests) == 1
     evidence = json.loads(model.requests[0]["input"][0]["content"])
     assert evidence["event"]["eventId"] == "occurrence"
-    assert len(evidence["event"]["breadcrumbs"]) == 13
-    assert evidence["event"]["exceptions"][0]["frames"][0]["line"] == 1
+    assert [crumb["title"] for crumb in evidence["event"]["breadcrumbs"]] == [f"event-{n}" for n in range(13)]
+    frame_ref = evidence["event"]["exceptions"][0]["frames"]["$frame_refs"][0]
+    assert evidence["trace"]["frames"][frame_ref]["frame"]["line"] == 1
     assert evidence["event"]["_source_revisions"]["release_mapping_confirmed"] is False
     assert "private-user" not in json.dumps(evidence) and "private-token" not in json.dumps(evidence)
     posts = [body for method, path, body in github.calls if method == "POST" and path.endswith("/pulls")]
@@ -82,19 +92,34 @@ def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkey
     assert not any("/merge" in path for _, path, _ in github.calls)
 
 
-def test_interrupted_second_pr_resumes_without_logging_or_model_recharge(monkeypatch):
+@pytest.mark.parametrize("interruption", ["checkpoint", "branch", "production_pr"])
+def test_interrupted_publication_resumes_without_logging_or_model_recharge(monkeypatch, interruption):
     monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "test-api-key")
     github, logging, model = GitHub(), Logging(), Model()
-    github.fail_develop_once = True
+    original = github.rest
+    def interrupt(method, path, body=None):
+        if method == "POST":
+            if interruption == "checkpoint" and path.endswith("/git/refs") and body["ref"].startswith("refs/heads/"):
+                raise RuntimeError("publication interruption before branch")
+            if interruption == "branch" and path.endswith("/pulls"):
+                raise RuntimeError("publication interruption before first PR")
+        return original(method, path, body)
+    github.rest = interrupt
+    github.fail_develop_once = interruption == "production_pr"
     with pytest.raises(RuntimeError, match="interruption"):
         runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
+    github.rest = original
     before = len(github.calls)
+    logging_calls_after_failure = logging.calls
     result = runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
     assert set(result["pull_requests"]) == {"production", "develop"}
-    assert len(model.requests) == logging.calls == 1
+    assert len(model.requests) == 1
+    assert logging.calls == logging_calls_after_failure
     assert len(github.issues) == 1
     assert all(result["issue"]["url"] in issue["html_url"] for issue in github.issues.values())
     assert not any(method in {"PATCH", "PUT", "DELETE"} and "/pulls/" in path for method, path, _ in github.calls[before:])
+    assert not any(method == "POST" and path.endswith(("/git/commits", "/git/trees"))
+                   for method, path, _ in github.calls[before:])
 
 
 def test_foreign_app_is_rejected_before_any_external_work():

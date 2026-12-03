@@ -3,8 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 
-from firebase_functions import options
-from firebase_functions.alerts import crashlytics_fn
+from firebase_functions import alerts_fn, options
 from firebase_functions.params import SecretParam
 
 from crashfix.config import AUTOMATION_REPOSITORY, load_environment, load_settings
@@ -37,26 +36,26 @@ def dispatch_alert(event, kind: str) -> None:
     print(f"Dispatched Crashlytics issue {alert.issue_id} to GitHub Actions")
 
 
-@crashlytics_fn.on_new_fatal_issue_published(**_TRIGGER)
-def crashlyticsNewFatal(event: crashlytics_fn.CrashlyticsNewFatalIssueEvent) -> None:
+@alerts_fn.on_alert_published(alert_type=alerts_fn.AlertType.CRASHLYTICS_NEW_FATAL_ISSUE, **_TRIGGER)
+def crashlyticsNewFatal(event: alerts_fn.OnAlertPublishedEvent) -> None:
     dispatch_alert(event, "fatal")
 
 
-@crashlytics_fn.on_new_nonfatal_issue_published(**_TRIGGER)
-def crashlyticsNewNonfatal(event: crashlytics_fn.CrashlyticsNewNonfatalIssueEvent) -> None:
+@alerts_fn.on_alert_published(alert_type=alerts_fn.AlertType.CRASHLYTICS_NEW_NONFATAL_ISSUE, **_TRIGGER)
+def crashlyticsNewNonfatal(event: alerts_fn.OnAlertPublishedEvent) -> None:
     dispatch_alert(event, "nonfatal")
 
 
-@crashlytics_fn.on_new_anr_issue_published(**_TRIGGER)
-def crashlyticsNewAnr(event: crashlytics_fn.CrashlyticsNewAnrIssueEvent) -> None:
+@alerts_fn.on_alert_published(alert_type=alerts_fn.AlertType.CRASHLYTICS_NEW_ANR_ISSUE, **_TRIGGER)
+def crashlyticsNewAnr(event: alerts_fn.OnAlertPublishedEvent) -> None:
     dispatch_alert(event, "anr")
 
 
-@crashlytics_fn.on_regression_alert_published(**_TRIGGER)
-def crashlyticsRegression(event: crashlytics_fn.CrashlyticsRegressionAlertEvent) -> None:
+@alerts_fn.on_alert_published(alert_type=alerts_fn.AlertType.CRASHLYTICS_REGRESSION, **_TRIGGER)
+def crashlyticsRegression(event: alerts_fn.OnAlertPublishedEvent) -> None:
     dispatch_alert(event, "regression")
 
 
-@crashlytics_fn.on_velocity_alert_published(**_TRIGGER)
-def crashlyticsVelocity(event: crashlytics_fn.CrashlyticsVelocityAlertEvent) -> None:
+@alerts_fn.on_alert_published(alert_type=alerts_fn.AlertType.CRASHLYTICS_VELOCITY, **_TRIGGER)
+def crashlyticsVelocity(event: alerts_fn.OnAlertPublishedEvent) -> None:
     dispatch_alert(event, "velocity")

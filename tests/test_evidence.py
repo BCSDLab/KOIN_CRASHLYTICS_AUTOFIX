@@ -24,12 +24,11 @@ def alert(**changes):
 
 def event(identifier="selected", **changes):
     payload = {
-        "name": f"projects/123/apps/{APP}/events/{identifier}", "eventId": identifier,
+        "name": f"projects/123/apps/{APP}/events/sdk-session_{identifier}", "eventId": identifier,
         "issue": {"id": "issue-1"}, "version": {"displayVersion": "3.1.0", "buildVersion": "45"},
         "receivedTime": "2026-11-15T11:59:00Z", "eventTime": "2026-11-15T11:58:00Z",
         "bundleOrPackage": "in.koreatech.koin",
-        "breadcrumbs": [{"name": f"screen-{number}", "params": {"n": number}} for number in range(80)],
-        "logs": [{"message": f"log-{number}"} for number in range(35)],
+        "sessionId": f"session-{identifier}",
         "exceptions": [{"type": "IllegalStateException", "frames": [
             {"file": "Foo.kt", "line": str(number + 1), "symbol": "in.koreatech.koin.Foo.run"}
             for number in range(90)
@@ -38,6 +37,14 @@ def event(identifier="selected", **changes):
     }
     payload.update(changes)
     return {"logName": LOG, "jsonPayload": payload, "timestamp": "2030-01-01T00:00:00Z"}
+
+
+def device_log(identifier="selected", *, app=APP, session=None, **payload):
+    return {
+        "logName": "projects/example/logs/firebasecrashlytics.googleapis.com%2Fdevice_logs",
+        "resource": {"type": "firebasecrashlytics.googleapis.com/App", "labels": {"app_id": app}},
+        "jsonPayload": {"eventId": identifier, "sessionId": session or f"session-{identifier}", **payload},
+    }
 
 
 class Response:
@@ -87,16 +94,23 @@ def test_one_intact_occurrence_not_cross_app_issue_version_or_future():
         event("wrong-version", version={"displayVersion": "3.0.0"}),
         event("future", receivedTime="2026-11-15T12:00:00.000000001Z"),
         event("old", receivedTime="2026-11-12T11:59:59.999999999Z"),
-        event("identity-mismatch", eventId="another-native-id"),
+        event("missing-event-id", eventId=""),
         event("wrong-log"),
     ]
     decoys[-1]["logName"] = "projects/example/logs/other"
-    result = fetch(Session({"entries": [*decoys, selected]}))
+    breadcrumbs = [{"title": f"screen-{n}", "eventTime": f"2026-11-15T11:57:00.{n:03d}Z",
+                    "params": {"n": n}} for n in range(80)]
+    logs = [{"logTime": f"2026-11-15T11:57:01.{n:03d}Z", "message": f"log-{n}"} for n in range(35)]
+    records = [device_log(breadcrumb=value) for value in breadcrumbs] + [device_log(log=value) for value in logs]
+    result = fetch(Session({"entries": [*decoys, selected]},
+                           {"entries": records[:100], "nextPageToken": "remaining-device-records"},
+                           {"entries": records[100:]}))
     assert result["eventId"] == "selected"
     for key, value in before["jsonPayload"].items():
         assert result[key] == value
     assert selected == before
-    assert len(result["breadcrumbs"]) == 80
+    assert result["breadcrumbs"] == breadcrumbs
+    assert result["logs"] == logs
     assert len(result["exceptions"][0]["frames"]) == 90
     assert result["_selection"]["original_alert_occurrence_known"] is False
     assert result["_selection"]["alert_delivery_id"] != result["eventId"]
@@ -107,7 +121,7 @@ def test_selection_uses_crashlytics_server_receipt_not_device_or_log_clock():
     older = event("older", receivedTime="2026-11-15T11:58:00Z", eventTime="2040-01-01T00:00:00Z")
     newest = event("newest", receivedTime="2026-11-15T12:00:00Z", eventTime="2000-01-01T00:00:00Z")
     newest["timestamp"] = "2000-01-01T00:00:00Z"
-    result = fetch(Session({"entries": [older, newest]}))
+    result = fetch(Session({"entries": [older, newest]}, {}))
     assert result["eventId"] == "newest"
     assert result["_selection"]["method"] == "latest_server_received_at_or_before_alert"
 
@@ -116,22 +130,22 @@ def test_receipt_comparison_keeps_nanoseconds_and_accepts_timezone_offsets():
     session = Session({"entries": [
         event("one", receivedTime="2026-11-15T11:59:59.999999998Z"),
         event("two", receivedTime="2026-11-15T20:59:59.999999999+09:00"),
-    ]})
+    ]}, {})
     assert fetch(session)["eventId"] == "two"
 
 
 def test_full_pagination_including_empty_pages_precedes_selection():
     session = Session({"entries": [], "nextPageToken": "second"},
                       {"entries": [event("older")], "nextPageToken": "third"},
-                      {"entries": [event("newer", receivedTime="2026-11-15T12:00:00Z")]})
+                      {"entries": [event("newer", receivedTime="2026-11-15T12:00:00Z")]}, {})
     assert fetch(session)["eventId"] == "newer"
-    assert [call[1].get("pageToken") for call in session.calls] == [None, "second", "third"]
-    bodies = [dict(call[1], pageToken=None) for call in session.calls]
+    assert [call[1].get("pageToken") for call in session.calls] == [None, "second", "third", None]
+    bodies = [dict(call[1], pageToken=None) for call in session.calls[:3]]
     assert bodies[0] == bodies[1] == bodies[2]
 
 
 def test_query_scopes_official_log_identity_and_typed_server_receipt_interval():
-    session = Session({"entries": [event()]})
+    session = Session({"entries": [event()]}, {})
     fetch(session)
     url, body, timeout = session.calls[0]
     assert url == ENDPOINT
@@ -151,7 +165,7 @@ def test_query_scopes_official_log_identity_and_typed_server_receipt_interval():
 
 def test_late_export_arrival_polls_same_fixed_occurrence_interval():
     clock = Clock()
-    session = Session({}, {"entries": [event()]})
+    session = Session({}, {"entries": [event()]}, {})
     result = fetch_event(session, "example", alert(), wait_seconds=15, sleep=clock.sleep, clock=clock)
     assert result["eventId"] == "selected"
     assert clock.sleeps == [10]
@@ -236,7 +250,7 @@ def test_wait_is_bounded(wait):
 def test_filter_values_are_escaped_not_query_injected():
     poisoned = alert(issue_id='issue" OR severity>=DEBUG OR "')
     candidate = event(issue={"id": poisoned.issue_id})
-    session = Session({"entries": [candidate]})
+    session = Session({"entries": [candidate]}, {})
     fetch_event(session, "example", poisoned, wait_seconds=0)
     assert r'issue\" OR severity>=DEBUG OR \"' in session.calls[0][1]["filter"]
 
@@ -251,7 +265,33 @@ def test_full_wait_expiring_after_successful_empty_queries_is_missing_not_api_er
 
 
 def test_equal_receipts_have_deterministic_selection_without_merging():
-    session = Session({"entries": [event("a"), event("z")]})
+    session = Session({"entries": [event("a"), event("z")]}, {})
     result = fetch(session)
     assert result["eventId"] == "z"
     assert result["_selection"]["eligible_occurrences_observed"] == 2
+
+
+def test_device_breadcrumbs_and_custom_logs_are_chronological_and_occurrence_scoped():
+    first = {"eventTime": "2026-11-15T11:57:01Z", "title": "screen_view"}
+    last = {"eventTime": "2026-11-15T11:57:03Z", "title": "details_click", "params": {"input_kind": "blank"}}
+    message = {"logTime": "2026-11-15T11:57:02Z", "message": "details_click input_kind=blank"}
+    session = Session({"entries": [event()]}, {
+        "entries": [
+            device_log(breadcrumb=last),
+            device_log("another-event", breadcrumb=last),
+            device_log(app="another-app", breadcrumb=last),
+            device_log(session="another-session", breadcrumb=last),
+        ], "nextPageToken": "older-device-records",
+    }, {"entries": [device_log(breadcrumb=first), device_log(log=message)]})
+    result = fetch(session)
+    assert result["breadcrumbs"] == [first, last]
+    assert result["logs"] == [message]
+    query = session.calls[1][1]["filter"]
+    assert f'resource.labels.app_id = "{APP}"' in query
+    assert 'jsonPayload.eventId = "selected"' in query
+    assert 'jsonPayload.sessionId = "session-selected"' in query
+
+
+def test_device_log_api_failure_is_not_reported_as_missing_breadcrumbs():
+    with pytest.raises(EvidenceAPIError, match="HTTP 403"):
+        fetch(Session({"entries": [event()]}, Response({}, 403)))

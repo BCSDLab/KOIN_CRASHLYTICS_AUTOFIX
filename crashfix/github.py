@@ -17,6 +17,18 @@ class GitHubError(RuntimeError):
         super().__init__(f"GitHub {operation} failed (HTTP {status})")
 
 
+def is_bot_commit(commit: dict, bot_login: str) -> bool:
+    """GitHub may sign a bot-authored commit with its web-flow committer."""
+    if not isinstance(commit, dict) or (commit.get("author") or {}).get("login") != bot_login:
+        return False
+    committer = (commit.get("committer") or {}).get("login")
+    if committer == bot_login:
+        return True
+    verification = (commit.get("commit") or {}).get("verification") or {}
+    return (committer == "web-flow" and verification.get("verified") is True
+            and verification.get("reason") == "valid")
+
+
 class GitHub:
     def __init__(self, repository: str, token: str, bot_login: str, session=None):
         self.repository = repository

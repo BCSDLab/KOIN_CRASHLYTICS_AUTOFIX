@@ -22,11 +22,13 @@ def test_collected_occurrence_can_be_consumed_without_second_logging_read(tmp_pa
     handoff.seal(bundle, path, purpose="evidence")
     assert b"occurrence" not in path.read_bytes() and b"private-token" not in path.read_bytes()
     recovered = handoff.validate_evidence(handoff.unseal(path, purpose="evidence"), ALERT)
+    logging_reads_after_collection = logging.calls
     result = runner.run(ALERT, SETTINGS, github=github, model_session=model, run_url=RUN, evidence=recovered)
     assert set(result["pull_requests"]) == {"production", "develop"}
-    assert logging.calls == 1 and len(model.requests) == 1
+    assert logging.calls == logging_reads_after_collection and len(model.requests) == 1
     supplied = json.loads(model.requests[0]["input"][0]["content"])
     assert supplied["event"]["eventId"] == "occurrence"
+    assert supplied["event"]["name"] == bundle["event"]["name"]
     assert supplied["event"]["_source_revisions"]["production"] == PARENT
     assert "private-user" not in json.dumps(supplied) and "private-token" not in json.dumps(supplied)
 

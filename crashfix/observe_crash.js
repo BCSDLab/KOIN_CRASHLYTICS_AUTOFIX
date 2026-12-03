@@ -1,5 +1,7 @@
 'use strict';
 
+const MAX_STACK_FRAMES = 1000;
+
 // Only the dedicated emulator's Crashlytics upload setting is forced off.
 // Throwable arguments, recordException calls and application failures stay real.
 Java.perform(function () {
@@ -46,11 +48,11 @@ Java.perform(function () {
                     const messageValue = current.getMessage();
                     const message = messageValue === null ? '' : String(messageValue);
                     const stack = current.getStackTrace();
-                    if (message.length > 8192 || stack.length > 80) {
+                    if (message.length > 8192 || stack.length > MAX_STACK_FRAMES) {
                         complete = false;
                     }
                     const frames = [];
-                    for (let i = 0; i < Math.min(stack.length, 80); i++) {
+                    for (let i = 0; i < Math.min(stack.length, MAX_STACK_FRAMES); i++) {
                         const element = stack[i];
                         const file = element.getFileName();
                         const line = element.getLineNumber();

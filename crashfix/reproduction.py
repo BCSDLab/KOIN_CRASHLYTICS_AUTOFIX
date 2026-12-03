@@ -13,15 +13,25 @@ import re
 import subprocess
 import tempfile
 import time
+import traceback
 import xml.etree.ElementTree as ET
 from .config import BUNDLE_ID
+from .model_budget import ResponsesBudget
 from .prompts import REPRODUCTION_INSTRUCTIONS
+from .source import model_event
 
 PACKAGE = BUNDLE_ID
 MAX_ACTIONS = 24
 MAX_PLAN_MS = 120_000
 MAX_CAPTURE = 8 * 1024 * 1024
 MAX_SECONDS = 300
+MAX_STACK_FRAMES = 1000
+POST_ACTION_OBSERVE_SECONDS = 60
+# Keep the former /4 token allowances separate from per-message wire bounds.
+MAX_INPUT_TOKENS = 175_000
+MAX_OUTPUT_TOKENS = 25_000
+MAX_REQUEST_BYTES = 700_000
+MAX_RESPONSE_BYTES = 100_000
 PREFIX_READY = "CRASHFIX_READY "
 PREFIX_EXCEPTION = "CRASHFIX_EXCEPTION "
 PREFIX_ERROR = "CRASHFIX_OBSERVER_ERROR"
@@ -46,9 +56,12 @@ def _event_bound(alert, event):
     version = event.get("version", {})
     identifier = event.get("eventId")
     issue, name = event.get("issue"), event.get("name")
+    parts = name.split("/") if isinstance(name, str) else []
     return (isinstance(version, dict) and _text(identifier, 256)
             and isinstance(issue, dict) and issue.get("id") == alert.issue_id
-            and isinstance(name, str) and name.endswith("/apps/" + alert.app_id + "/events/" + identifier)
+            and len(parts) == 6 and parts[0] == "projects" and bool(parts[1])
+            and parts[2] == "apps" and parts[3] == alert.app_id
+            and parts[4] == "events" and bool(parts[5])
             and version.get("displayVersion") == alert.app_version
             and _text(version.get("displayVersion"), 128)
             and isinstance(version.get("buildVersion"), str)
@@ -86,7 +99,7 @@ PLAN_SCHEMA = {"type": "object", "additionalProperties": False,
 
 # Only clearly read/navigation controls are eligible; unknown controls are not
 # guessed safe from a resource ID or from a model's safety assertion.
-_SAFE_LABEL = re.compile(r"^(?:home|back|up|search|menu|notice(?:s)?|bus(?: timetable)?|timetable|cafeteria|meal(?:s)?|settings|information|details|calendar|refresh|close|next page|previous page|홈|뒤로|뒤로가기|이전|닫기|검색|메뉴|공지(?:사항)?|버스|버스 시간표|시간표|식단|학식|식당|설정|정보|상세(?:보기)?|더보기|달력|새로고침|캠퍼스|학교|동아리|상점|가게|생활|커뮤니티|복덕방|분실물|전화번호|운행정보|셔틀버스|대성버스|시내버스)(?:\s*(?:탭|화면|보기|메뉴|button|tab))?$", re.I)
+_SAFE_LABEL = re.compile(r"^(?:home|back|up|search|menu|notice(?:s)?|bus(?: timetable)?|timetable|cafeteria|meal(?:s)?|settings|information|details|calendar|refresh|close|next page|previous page|schedules|홈|뒤로|뒤로가기|이전|닫기|검색|메뉴|공지(?:사항)?|버스|버스 시간표|시간표|식단|학식|식당|설정|정보|상세(?:보기)?|더보기|달력|새로고침|캠퍼스|학교|동아리|상점|가게|생활|커뮤니티|복덕방|분실물|전화번호|운행정보|셔틀버스|대성버스|시내버스)(?:\s*(?:탭|화면|보기|메뉴|button|tab))?$", re.I)
 _UNSAFE = re.compile(r"send|submit|order|purchase|payment|pay\b|delete|remove|sign.?up|register|log.?in|sign.?in|log.?out|confirm|accept|agree|upload|post\b|write|report|reserve|book\b|cancel|unsubscribe|withdraw|전송|보내|주문|구매|결제|삭제|탈퇴|가입|로그인|로그아웃|확인|동의|등록|작성|신고|예약|취소|인증|비밀번호|이메일|전화걸기", re.I)
 
 
@@ -179,20 +192,29 @@ def create_plan(session, api_key, model, alert, event, sources):
         "safe_navigation_label_pattern": _SAFE_LABEL.pattern, "blocked_control_pattern": _UNSAFE.pattern,
         "patterns_case_insensitive": True, "max_breadcrumb_refs_per_action": 16, "max_source_refs_per_action": 8,
     }
+    trace = sources.trace(event)
     inputs = [{"role": "user", "content": json.dumps({
-        "alert": json.loads(alert.to_json()), "event": event, "trace": sources.trace(event),
+        "alert": json.loads(alert.to_json()), "event": model_event(event, trace), "trace": trace,
         "constraints": constraints,
     }, ensure_ascii=False)}]
     started = time.monotonic()
-    incoming = outgoing = calls_used = 0
+    calls_used = 0
+    budget = ResponsesBudget(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES)
     inspected = []
     for _ in range(8):
-        incoming += len(json.dumps(inputs).encode())
-        if incoming > 700_000 or time.monotonic() - started > 240:
-            raise ReproductionError("Replay planning budget exhausted")
+        if time.monotonic() - started > 240:
+            raise ReproductionError("Replay planning time budget exhausted")
+        try:
+            allowance = budget.output_allowance(6000)
+        except ValueError as error:
+            raise ReproductionError(str(error)) from None
         body = {"model": model, "instructions": REPRODUCTION_INSTRUCTIONS, "input": list(inputs), "tools": tools,
-                "store": False, "include": ["reasoning.encrypted_content"], "max_output_tokens": 6000,
+                "store": False, "include": ["reasoning.encrypted_content"], "max_output_tokens": allowance,
                 "text": {"format": {"type": "json_schema", "name": "reproduction_plan", "strict": True, "schema": PLAN_SCHEMA}}}
+        try:
+            budget.check_request(body)
+        except ValueError as error:
+            raise ReproductionError(str(error)) from None
         try:
             response = session.post("https://api.openai.com/v1/responses", headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
                                     json=body, timeout=max(1, min(60, 240 - (time.monotonic() - started))))
@@ -200,8 +222,11 @@ def create_plan(session, api_key, model, alert, event, sources):
             data = response.json()
         except Exception:
             raise ReproductionError("Replay planning request failed") from None
-        outgoing += len(json.dumps(data).encode())
-        if outgoing > 100_000 or not isinstance(data, dict) or data.get("status") not in (None, "completed"):
+        try:
+            budget.record(data)
+        except ValueError as error:
+            raise ReproductionError(str(error)) from None
+        if data.get("status") not in (None, "completed"):
             raise ReproductionError("Replay planning output incomplete")
         output = data.get("output", [])
         if not isinstance(output, list) or any(not isinstance(x, dict) for x in output):
@@ -248,8 +273,23 @@ def create_plan(session, api_key, model, alert, event, sources):
     raise ReproductionError("Replay planning round budget exhausted")
 
 
-def _message_hash(message):
-    return hashlib.sha256(" ".join(message.split()).encode()).hexdigest()
+_ART_ALLOCATION_FAILURE = re.compile(
+    r"Failed to allocate a \d+ byte allocation with \d+ free bytes and "
+    r"\d+(?:\.\d+)?(?:[KMGT]?B| bytes) until OOM, target footprint \d+, growth limit \d+"
+    r"(?P<gc>; giving up on allocation because <1% of heap free after GC\.)?"
+)
+
+
+def _message_hash(message, exception_type):
+    normalized = " ".join(message.split())
+    allocation = (_ART_ALLOCATION_FAILURE.fullmatch(normalized)
+                  if exception_type == "java.lang.OutOfMemoryError" else None)
+    if allocation is not None:
+        # ART's byte counts are volatile heap telemetry, not exception identity.
+        # Type and the complete ordered stack are still checked independently.
+        normalized = "ART allocation failure" + ("; GC <1% heap free" if allocation["gc"] else "")
+        return hashlib.sha256(b"art-allocation-v1\0" + normalized.encode()).hexdigest()
+    return hashlib.sha256(normalized.encode()).hexdigest()
 
 
 def _symbol(value):
@@ -260,10 +300,10 @@ def _symbol(value):
 
 
 def _frames(value):
-    if not isinstance(value, list) or len(value) > 1000:
+    if not isinstance(value, list) or len(value) > MAX_STACK_FRAMES:
         return []
     result = []
-    for frame in value[:80]:
+    for frame in value:
         if not isinstance(frame, dict):
             return []
         symbol = _symbol(frame.get("symbol"))
@@ -284,7 +324,7 @@ def _frames(value):
 def _ordered_anchors(expected, actual):
     # Preserve the complete bounded ordered stack, not just generic leading
     # library frames shared by unrelated application call sites.
-    if not isinstance(expected, list) or len(expected) > 80:
+    if not isinstance(expected, list) or len(expected) > MAX_STACK_FRAMES:
         return False
     anchors = _frames(expected)
     if len(anchors) != len(expected) or len(anchors) < 2 or len({x["symbol"] for x in anchors}) < 2:
@@ -295,13 +335,57 @@ def _ordered_anchors(expected, actual):
         for i in range(cursor, len(observed)):
             frame = observed[i]
             if (frame["symbol"] == anchor["symbol"]
-                    and (anchor["file"] is None or frame["file"] == anchor["file"])
+                    and (anchor["file"] is None or frame["file"] == anchor["file"]
+                         or (anchor["line"] is None and frame["file"] is None))
                     and (anchor["line"] is None or frame["line"] == anchor["line"])):
                 cursor = i + 1
                 break
         else:
             return False
     return True
+
+
+def _allocation_anchors(expected, actual):
+    """Allow one internal wrapper and one adjacent library line for ART OOM.
+
+    The fault prefix, tail and every application frame remain exact. All other
+    original frames must appear in order; this is not a common-prefix match.
+    """
+    if not isinstance(expected, list):
+        return False
+    anchors, observed = _frames(expected), _frames(actual)
+    if (len(anchors) != len(expected) or len(anchors) < 16
+            or len({frame["symbol"] for frame in anchors}) < 2):
+        return False
+    states = {(False, False): 0}
+    for position, anchor in enumerate(anchors):
+        internal = (5 <= position < len(anchors) - 3
+                    and not anchor["symbol"].startswith(PACKAGE + ".")
+                    and anchor["symbol"].startswith(("java.", "javax.", "android.", "androidx.", "kotlin.", "kotlinx.", "com.android.")))
+        following = {}
+        for (skipped, shifted), cursor in states.items():
+            if internal and not skipped:
+                state = (True, shifted)
+                following[state] = min(following.get(state, len(observed) + 1), cursor)
+            for index in range(cursor, len(observed)):
+                frame = observed[index]
+                if (frame["symbol"] != anchor["symbol"]
+                        or not (anchor["file"] is None or frame["file"] == anchor["file"]
+                                or (anchor["line"] is None and frame["file"] is None))):
+                    continue
+                state = None
+                if anchor["line"] is None or frame["line"] == anchor["line"]:
+                    state = (skipped, shifted)
+                elif (internal and not shifted and anchor["file"] is not None
+                      and frame["file"] == anchor["file"] and type(frame["line"]) is int
+                      and abs(frame["line"] - anchor["line"]) == 1):
+                    state = (skipped, True)
+                if state is not None:
+                    following[state] = min(following.get(state, len(observed) + 1), index + 1)
+        states = following
+        if not states:
+            return False
+    return bool(states)
 
 
 def _exceptions_match(event, observation):
@@ -315,14 +399,18 @@ def _exceptions_match(event, observation):
         if (set(got) != {"type", "message_sha256", "frames"}
                 or not isinstance(got.get("message_sha256"), str)
                 or re.fullmatch(r"[0-9a-f]{64}", got["message_sha256"]) is None
-                or not isinstance(got.get("frames"), list) or not 2 <= len(got["frames"]) <= 80
+                or not isinstance(got.get("frames"), list) or not 2 <= len(got["frames"]) <= MAX_STACK_FRAMES
                 or any(not isinstance(f, dict) or set(f) != {"symbol", "file", "line"} for f in got["frames"])
                 or _frames(got["frames"]) != got["frames"]):
             return False
-        messages = [want[x] for x in ("reason", "message") if isinstance(want.get(x), str) and want[x].strip()]
-        if messages and any(got.get("message_sha256") != _message_hash(message) for message in messages):
+        messages = [want[x] for x in ("exceptionMessage", "subtitle", "reason", "message")
+                    if isinstance(want.get(x), str) and want[x].strip()]
+        if messages and any(got.get("message_sha256") != _message_hash(message, want["type"]) for message in messages):
             return False
-        if not _ordered_anchors(want.get("frames"), got.get("frames")):
+        allocation = (want["type"] == "java.lang.OutOfMemoryError" and messages
+                      and all(_ART_ALLOCATION_FAILURE.fullmatch(" ".join(message.split())) for message in messages))
+        if (not _ordered_anchors(want.get("frames"), got.get("frames"))
+                and not (allocation and _allocation_anchors(want.get("frames"), got.get("frames")))):
             return False
     return True
 
@@ -371,7 +459,7 @@ def verify_report(alert, event, report):
                     or trace.get("package") != PACKAGE or trace.get("pid") != pid or trace.get("thread") != "main"):
                 return False
             observed_frames = trace.get("frames")
-            if (not isinstance(observed_frames, list) or not 2 <= len(observed_frames) <= 80
+            if (not isinstance(observed_frames, list) or not 2 <= len(observed_frames) <= MAX_STACK_FRAMES
                     or any(not isinstance(f, dict) or set(f) != {"symbol", "file", "line"} for f in observed_frames)
                     or _frames(observed_frames) != observed_frames):
                 return False
@@ -496,7 +584,7 @@ def _nonfatal_observations(ready, records):
             if (not isinstance(error, dict) or not _text(error.get("type"), 300)
                     or not isinstance(error.get("message"), str) or len(error["message"]) > 8192):
                 break
-            safe.append({"type": error["type"], "message_sha256": _message_hash(error["message"]), "frames": _frames(error.get("frames"))})
+            safe.append({"type": error["type"], "message_sha256": _message_hash(error["message"], error["type"]), "frames": _frames(error.get("frames"))})
         else:
             yield {**_base_observation(ready, "nonfatal", "frida_record_exception"), "complete": True, "exceptions": safe}
 
@@ -510,8 +598,9 @@ def _stack_line(text):
     match = _STACK.fullmatch(text)
     if not match:
         return None
+    line = int(match[3]) if match[3] else None
     return {"symbol": match[1], "file": match[2] if match[2] not in {"Unknown Source", "Native Method", ""} else None,
-            "line": int(match[3]) if match[3] else None}
+            "line": line if line is not None and line > 0 else None}
 
 
 def _log_lines(text):
@@ -543,7 +632,7 @@ def _fatal_observations(ready, text):
                 if errors and not message.strip().startswith("Caused by:"):
                     # Two independent top-level errors are not a cause chain.
                     break
-                errors.append({"type": match[1], "message_sha256": _message_hash(match[2] or ""), "frames": []})
+                errors.append({"type": match[1], "message_sha256": _message_hash(match[2] or "", match[1]), "frames": []})
             elif errors:
                 frame = _stack_line(message)
                 if frame:
@@ -657,6 +746,9 @@ def _foreground(adb):
 
 
 def _launch(adb):
+    # A cold Google APIs AVD can leave Pixel Launcher's ANR dialog above the app.
+    # Stop only that emulator launcher; preserve the target process on resume.
+    _run(adb + ["shell", "am", "force-stop", "com.google.android.apps.nexuslauncher"])
     # Resolve only the standard launcher, never a model-supplied component.
     result = _run(adb + ["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", PACKAGE])
     candidates = [x.strip() for x in result.splitlines() if re.fullmatch(re.escape(PACKAGE) + r"/[A-Za-z0-9_.$]+", x.strip())]
@@ -735,7 +827,7 @@ def reproduce(alert, event, plan, apk, output_directory, *, serial="emulator-555
         os.chmod(observer_path, 0o600)
         log_process = _start(adb + ["logcat", "-b", "main", "-b", "system", "-b", "crash", "-v", "threadtime",
                                    "AndroidRuntime:E", "ActivityManager:E", "*:S"], log_stream)
-        observer_process = _start(["frida", "-D", serial, "-f", PACKAGE, "-l", str(Path(__file__).with_name("observe_crash.js")), "-q", "--timeout", "180", "--exit-on-error"], observer_stream)
+        observer_process = _start(["frida", "-D", serial, "-f", PACKAGE, "-l", str(Path(__file__).with_name("observe_crash.js")), "-q", "--timeout", str(MAX_SECONDS), "--exit-on-error"], observer_stream)
         started = time.monotonic()
         # Bounded readiness polling is observation setup, not a second replay.
         ready = None
@@ -781,13 +873,18 @@ def reproduce(alert, event, plan, apk, output_directory, *, serial="emulator-555
                 # At most six current-hierarchy observations, never a retry of
                 # an input action. Missing/private/login UI ends this attempt.
                 for poll in range(6):
-                    _run(adb + ["shell", "uiautomator", "dump", "/sdcard/crashfix-window.xml"], timeout=8)
-                    xml = _run(adb + ["exec-out", "cat", "/sdcard/crashfix-window.xml"], limit=2_000_000)
-                    xml_path = directory / f"ui-{index}-{poll}.xml"
-                    with xml_path.open("x", encoding="utf-8") as stream:
-                        stream.write(xml)
-                    os.chmod(xml_path, 0o600)
-                    target = _tap_target(xml, action["selector"])
+                    try:
+                        _run(adb + ["shell", "uiautomator", "dump", "/sdcard/crashfix-window.xml"], timeout=8)
+                        xml = _run(adb + ["exec-out", "cat", "/sdcard/crashfix-window.xml"], limit=2_000_000)
+                        xml_path = directory / f"ui-{index}-{poll}.xml"
+                        with xml_path.open("x", encoding="utf-8") as stream:
+                            stream.write(xml)
+                        os.chmod(xml_path, 0o600)
+                        target = _tap_target(xml, action["selector"])
+                    except (OSError, ReproductionError, subprocess.SubprocessError, ET.ParseError):
+                        failure = directory / f"ui-{index}-{poll}.failure.txt"
+                        failure.write_text(traceback.format_exc()[:32768], encoding="utf-8")
+                        os.chmod(failure, 0o600)
                     if target is not None:
                         break
                     time.sleep(0.25)
@@ -815,7 +912,27 @@ def reproduce(alert, event, plan, apk, output_directory, *, serial="emulator-555
             if name != "swipe" and action["duration_ms"]:
                 time.sleep(action["duration_ms"] / 1000)
             report["actions_executed"] += 1
-        time.sleep(1)
+        observation_started = time.monotonic()
+        observation_deadline = min(started + MAX_SECONDS - 30, observation_started + POST_ACTION_OBSERVE_SECONDS)
+        observation_end = "deadline"
+        kind = _kind(alert, event)
+        while time.monotonic() < observation_deadline:
+            captured_ready, captured_records, failed = _observer_records(_read_local(observer_path))
+            if failed or captured_ready != ready:
+                raise ReproductionError("observer_failed")
+            observed = (list(_nonfatal_observations(ready, captured_records)) if kind == "nonfatal" else
+                        list(_fatal_observations(ready, _read_local(log_path))) if kind == "fatal" else [])
+            if any(verify_report(alert, event, {**report, "status": "reproduced", "observation": item})
+                   for item in observed):
+                observation_end = "matching_evidence"
+                break
+            if observer_process.poll() is not None or log_process.poll() is not None:
+                observation_end = "capture_ended"
+                break
+            time.sleep(min(0.5, max(0, observation_deadline - time.monotonic())))
+        report["post_action_observation"] = {
+            "seconds": round(time.monotonic() - observation_started, 3), "ended_by": observation_end,
+        }
         observer_exit = observer_process.poll()
         if observer_exit is not None:
             replay_complete = False
@@ -875,6 +992,10 @@ def reproduce(alert, event, plan, apk, output_directory, *, serial="emulator-555
         # Exception strings from subprocess/device/model output must never leak.
         code = str(error) if isinstance(error, ReproductionError) and re.fullmatch(r"[a-z_]+", str(error)) else "device_or_plan_unavailable"
         report["limitations"].append(code)
+        if log_stream is not None:
+            failure = directory / "failure.txt"
+            failure.write_text(traceback.format_exc()[:32768], encoding="utf-8")
+            os.chmod(failure, 0o600)
         # A genuine startup fatal/nonfatal can precede selector resolution or
         # PID lookup. Device/UI failure does not erase already captured proof.
         if observer_ready and code not in {"observer_failed", "observer_unavailable"}:

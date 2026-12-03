@@ -64,11 +64,18 @@ def _inconclusive(alert: Alert, event: dict, reason: str) -> dict:
             "limitations": [reason], "actions_executed": 0}
 
 
-def prepare(evidence: Path, work: Path, settings, *, github=None, distribution_session=None, model_session=None) -> None:
+def prepare(evidence: Path, work: Path, settings, *, github=None, distribution_session=None, model_session=None,
+            plan_in: Path | None = None) -> None:
     bundle = validate_evidence(unseal(evidence, purpose="evidence"))
     alert, event = Alert.from_input(bundle["alert"]), bundle["event"]
     if alert.app_id != settings.app_id:
         raise ValueError("Reproduction does not belong to the configured app")
+    plan = None
+    if plan_in is not None:
+        recorded = unseal(plan_in, purpose="replay-plan")
+        if recorded.get("evidence") != bundle or not isinstance(recorded.get("plan"), dict):
+            raise ValueError("Replay plan belongs to different occurrence or source evidence")
+        plan = recorded["plan"]
     work.mkdir(parents=True, exist_ok=True)
     context = work / "context.json"
     context.write_text(json.dumps(bundle, ensure_ascii=False))
@@ -86,18 +93,20 @@ def prepare(evidence: Path, work: Path, settings, *, github=None, distribution_s
         _summary("## AVD 재현\n\n원본 버전·빌드 APK를 확보하지 못해 실행하지 않았습니다. 재현 성공 또는 high priority로 처리하지 않습니다. 수정 PR 경로는 계속 진행합니다.")
         return
     (work / "binary.json").write_text(json.dumps(binary))
-    github = github or app_client(settings, APP_REPOSITORY, {"contents": "read"})
-    with tempfile.TemporaryDirectory(prefix="crashlytics-replay-source-") as temporary:
-        production = Path(temporary) / "production"
-        github.checkout(bundle["production_sha"], production)
-        release_sha = bundle["release_sha"]
-        release = production if release_sha == bundle["production_sha"] else None
-        if release_sha is not None and release is None:
-            release = Path(temporary) / "release"
-            github.checkout(release_sha, release)
-        plan = create_plan(model_session or requests.Session(), os.environ["CRASHLYTICS_OPENAI_API_KEY"],
-                           settings.model, alert, event, RepositorySources(production, release))
+    if plan is None:
+        github = github or app_client(settings, APP_REPOSITORY, {"contents": "read"})
+        with tempfile.TemporaryDirectory(prefix="crashlytics-replay-source-") as temporary:
+            production = Path(temporary) / "production"
+            github.checkout(bundle["production_sha"], production)
+            release_sha = bundle["release_sha"]
+            release = production if release_sha == bundle["production_sha"] else None
+            if release_sha is not None and release is None:
+                release = Path(temporary) / "release"
+                github.checkout(release_sha, release)
+            plan = create_plan(model_session or requests.Session(), os.environ["CRASHLYTICS_OPENAI_API_KEY"],
+                               settings.model, alert, event, RepositorySources(production, release))
     (work / "plan.json").write_text(json.dumps(plan, ensure_ascii=False))
+    seal({"evidence": bundle, "plan": plan}, work / "plan.enc", purpose="replay-plan")
     api_level, confirmed = _api_level(event)
     (work / "environment.json").write_text(json.dumps({"api_level": api_level,
         "original_os_version_matched": confirmed, "profile": "pixel_2", "original_hardware": False}))
@@ -189,6 +198,7 @@ def main() -> int:
     parser.add_argument("--result", type=Path)
     parser.add_argument("--publication", type=Path)
     parser.add_argument("--issue", type=Path)
+    parser.add_argument("--plan-in", type=Path)
     args = parser.parse_args()
     if args.operation in {"prepare", "replay", "seal"} and args.work is None:
         parser.error("--work is required")
@@ -201,7 +211,7 @@ def main() -> int:
     if args.operation == "promote-issue" and args.issue is None:
         parser.error("--issue is required")
     if args.operation == "prepare":
-        prepare(args.evidence, args.work, load_settings())
+        prepare(args.evidence, args.work, load_settings(), plan_in=args.plan_in)
     elif args.operation == "replay":
         replay(args.work)
     elif args.operation == "seal":

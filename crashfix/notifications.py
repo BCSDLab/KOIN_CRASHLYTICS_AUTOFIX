@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import requests
 
-from .github import GitHubError
+from .github import GitHubError, is_bot_commit
 from .reproduction import event_fingerprint, verify_report
 from .publish import validate_issue
 
@@ -96,8 +96,7 @@ def promote(github, alert, event, report, publication) -> dict:
 
     commit = github.rest('GET', root + '/commits/' + sha)
     if (not isinstance(commit, dict) or commit.get('sha') != sha
-            or (commit.get('author') or {}).get('login') != github.bot_login
-            or (commit.get('committer') or {}).get('login') != github.bot_login):
+            or not is_bot_commit(commit, github.bot_login)):
         return _result('publication_mismatch')
 
     # Validate the complete pair before the first write; POST adds without replacing labels.

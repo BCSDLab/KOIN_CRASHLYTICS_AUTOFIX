@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from crashfix.source import MAX_FILE_BYTES, MAX_SEARCH_RESULTS, RepositorySources, SourceError
+from crashfix.source import MAX_FILE_BYTES, MAX_SEARCH_RESULTS, RepositorySources, SourceError, model_event
 
 
 PACKAGE = "in.koreatech.koin.feature"
@@ -85,7 +85,8 @@ def test_same_package_source_sets_remain_explicitly_ambiguous(tmp_path):
     put(release, "feature/src/debug/java/Foo.kt")
     result = RepositorySources(production, release).trace(crash(frame()))
     assert len(result["frames"][0]["candidates"]) == 2
-    assert any("ambiguity" in note for note in result["frames"][0]["notes"])
+    assert "source_ambiguous" in result["frames"][0]["notes"]
+    assert "ambiguity" in result["note_definitions"]["source_ambiguous"]
 
 
 def test_explicit_source_suffix_can_disambiguate_duplicate_source_sets(tmp_path):
@@ -146,7 +147,7 @@ def test_invalid_or_stale_release_line_is_not_a_confirmed_location(tmp_path, lin
     put(release)
     item = candidate(RepositorySources(production, release).trace(crash(frame(line=line))))
     assert item["line"] is None
-    assert any("outside" in note for note in item["notes"])
+    assert "invalid_release_line" in item["notes"]
     assert item["production_counterparts"][0]["line"] is None
 
 
@@ -168,14 +169,16 @@ def test_missing_release_file_can_investigate_production_without_claiming_mappin
     result = RepositorySources(production, release).trace(crash(frame()))
     assert candidate(result)["checkout"] == "production"
     assert candidate(result)["line"] is None
-    assert any("Release source is unavailable" in note for note in result["frames"][0]["notes"])
+    assert "release_unavailable" in result["frames"][0]["notes"]
+    assert "Release source is unavailable" in result["note_definitions"]["release_unavailable"]
 
 
 def test_missing_app_source_is_information_not_a_policy_halt(tmp_path):
     production, release = snapshots(tmp_path)
     result = RepositorySources(production, release).trace(crash(frame(file="Missing.kt")))
     assert result["frames"][0]["candidates"] == []
-    assert result["frames"][0]["notes"]
+    assert result["frames"][0]["notes"] == ["source_missing", "release_unavailable"]
+    assert "missing/generated/obfuscated or external" in result["note_definitions"]["source_missing"]
 
 
 def test_all_exceptions_and_threads_preserved_and_developer_frames_prioritized(tmp_path):
@@ -184,14 +187,17 @@ def test_all_exceptions_and_threads_preserved_and_developer_frames_prioritized(t
     event = {"exceptions": [{"frames": [frame(owner="VENDOR", blamed=False, symbol="vendor.Foo.run")]},
                             {"frames": [frame(blamed=False)]}],
              "threads": [{"frames": [frame(blamed=True)]}, {"frames": [frame(file="Missing.kt")]}],
-             "blameFrame": frame()}
+             "errors": [{"frames": [frame()]}], "blameFrame": frame()}
     result = RepositorySources(production, None).trace(event)
-    assert len(result["frames"]) == 5
-    assert result["frames"][0]["origin"] == "blameFrame"
-    assert {item["origin"] for item in result["frames"]} == {
+    assert len(result["frames"]) == 4
+    assert result["frames"][0]["origins"] == [
+        "blameFrame", "threads[0].frames[0]", "errors[0].frames[0]",
+    ]
+    assert {origin for item in result["frames"] for origin in item["origins"]} == {
         "blameFrame", "exceptions[0].frames[0]", "exceptions[1].frames[0]",
-        "threads[0].frames[0]", "threads[1].frames[0]",
+        "threads[0].frames[0]", "threads[1].frames[0]", "errors[0].frames[0]",
     }
+    assert all("origin" not in item for item in result["frames"])
     assert any("not proof of root cause" in note for note in result["notes"])
 
 
@@ -367,9 +373,13 @@ def test_trace_lookup_bound_preserves_all_frame_records(tmp_path, monkeypatch):
     production = tmp_path / "production"
     put(production)
     monkeypatch.setattr(source, "MAX_TRACE_LOOKUPS", 2)
-    result = RepositorySources(production, None).trace(crash(*[frame(file="Missing.kt") for _ in range(5)]))
+    frames = [frame(file=f"Missing{index}.kt") for index in range(5)]
+    result = RepositorySources(production, None).trace(crash(*frames, *frames))
     assert len(result["frames"]) == 5
-    assert all("lookup limit" in item["notes"][0] for item in result["frames"][2:])
+    assert all(item["notes"] == ["lookup_limit"] for item in result["frames"][2:])
+    assert all(len(item["origins"]) == 2 for item in result["frames"])
+    assert "lookup limit" in result["note_definitions"]["lookup_limit"]
+    assert json.dumps(result).count("inspect this frame with read/search") == 1
 
 
 def test_read_existing_maestro_navigation_without_exposing_hidden_credentials(tmp_path):
@@ -383,3 +393,159 @@ def test_read_existing_maestro_navigation_without_exposing_hidden_credentials(tm
     assert ".maestro/.env" not in sources.list_files("production")
     with pytest.raises(SourceError):
         sources.read("production", ".maestro/.env")
+
+
+def test_only_exact_frame_data_coalesces_without_spending_extra_context(tmp_path, monkeypatch):
+    import crashfix.source as source
+
+    production, release = snapshots(tmp_path)
+    put(production)
+    put(release)
+    monkeypatch.setattr(source, "MAX_TRACE_CONTEXTS", 2)
+    original = frame()
+    reordered = dict(reversed(list(original.items())))
+    result = RepositorySources(production, release).trace(crash(
+        original, reordered, frame(line=6), frame(blamed=False),
+        frame(registers={"pc": "0x1234"}), frame(line="7"),
+    ))
+    assert len(result["frames"]) == 5
+    assert result["frames"][0]["origins"] == ["exceptions[0].frames[0]", "exceptions[0].frames[1]"]
+    assert result["frames"][0]["frame"] == original
+    assert result["limits"]["contextualized_frames"] == 2
+    assert [item["frame"]["line"] for item in result["frames"][:2]] == ["6", 6]
+    assert all(item["candidates"] for item in result["frames"][:2])
+    assert all(item["notes"] == ["lookup_limit"] for item in result["frames"][2:])
+    assert any(item["frame"].get("registers") == {"pc": "0x1234"} for item in result["frames"])
+
+
+def test_complex_repeated_stack_keeps_complete_origins_and_mapping_without_repeated_context(tmp_path):
+    production, release = snapshots(tmp_path)
+    put(release)
+    put(production, content="// newly inserted production line\n" * 4 + CODE)
+    developer = [frame(line=str(line), blamed=line == 6) for line in range(1, 9)]
+    vendor = [
+        frame(file=f"Paging{index}.kt", line=str(index + 12),
+              symbol=f"androidx.paging.internal.Paging{index}$collect$1.invokeSuspend",
+              owner="VENDOR", blamed=False)
+        for index in range(72)
+    ]
+    stack = developer + vendor
+    event = {
+        "blameFrame": developer[5],
+        "exceptions": [{"type": "java.lang.OutOfMemoryError", "frames": stack},
+                       {"type": "java.lang.OutOfMemoryError", "frames": stack}],
+        "threads": [{"name": "main", "blamed": True, "frames": stack},
+                    {"name": "DefaultDispatcher-worker-1", "frames": stack}],
+    }
+    serialize = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    original_event = serialize(event)
+    result = RepositorySources(production, release).trace(event)
+    single = RepositorySources(production, release).trace(crash(*stack))
+    assert serialize(event) == original_event
+    assert len(result["frames"]) == len(stack) == 80
+    assert result["frames"][0]["origins"][0] == "blameFrame"
+    assert sum(len(item["origins"]) for item in result["frames"]) == 321
+    by_frame = {json.dumps(item["frame"], sort_keys=True): item for item in result["frames"]}
+    assert len(by_frame) == 80
+    expected_origins = {key: set() for key in by_frame}
+    expected_origins[json.dumps(event["blameFrame"], sort_keys=True)].add("blameFrame")
+    for collection in ("exceptions", "threads"):
+        for group_index, group in enumerate(event[collection]):
+            for frame_index, raw_frame in enumerate(group["frames"]):
+                expected_origins[json.dumps(raw_frame, sort_keys=True)].add(
+                    f"{collection}[{group_index}].frames[{frame_index}]"
+                )
+    for key, item in by_frame.items():
+        assert set(item["origins"]) == expected_origins[key]
+        assert len(item["origins"]) == len(expected_origins[key])
+    for item in single["frames"]:
+        compacted = by_frame[json.dumps(item["frame"], sort_keys=True)]
+        assert compacted["candidates"] == item["candidates"]
+        assert compacted["notes"] == item["notes"]
+    for raw_frame in developer:
+        mapped = by_frame[json.dumps(raw_frame, sort_keys=True)]["candidates"][0]
+        assert mapped["path"] == PATH
+        assert mapped["line"] == int(raw_frame["line"])
+        assert mapped["production_counterparts"][0]["line"] == int(raw_frame["line"]) + 4
+        assert mapped["production_counterparts"][0]["line_mapping"] == "unique_unchanged_release_context"
+        assert "val answer = request.length" in mapped["context"]
+    assert result["limits"]["contextualized_frames"] == 8
+    assert result["note_definitions"] == {
+        "source_missing": result["note_definitions"]["source_missing"],
+        "release_unavailable": result["note_definitions"]["release_unavailable"],
+    }
+    assert serialize(result).count("No compatible Kotlin/Java source found") == 1
+    # Each repeated occurrence adds only its exact origin, not frame/source text.
+    growth = len(serialize(result).encode()) - len(serialize(single).encode())
+    assert growth < 10_000
+    expanded = dict(result, frames=[
+        dict(item, origins=[origin]) for item in result["frames"] for origin in item["origins"]
+    ])
+    request = {"event": event, "source_map": result}
+    repeated_request = {"event": event, "source_map": expanded}
+    assert len(serialize(request)) < len(serialize(repeated_request)) * 0.65
+
+
+def test_compacted_trace_keeps_read_and_context_limits_without_losing_mapping(tmp_path, monkeypatch):
+    import crashfix.source as source
+
+    production, release = snapshots(tmp_path)
+    put(production)
+    put(release)
+    monkeypatch.setattr(source, "MAX_TRACE_READ_BYTES", 2 * len(CODE.encode()))
+    monkeypatch.setattr(source, "MAX_TRACE_CHARS", 1)
+    sources = RepositorySources(production, release)
+    original_load = sources._load
+    reads = []
+
+    def load(checkout, path, *, byte_budget=None):
+        text = original_load(checkout, path, byte_budget=byte_budget)
+        reads.append((checkout, path, len(text.encode())))
+        return text
+
+    monkeypatch.setattr(sources, "_load", load)
+    result = sources.trace(crash(frame(), frame(), frame(line="7")))
+    assert reads == [("release", PATH, len(CODE.encode())),
+                     ("production", PATH, len(CODE.encode()))]
+    assert len(result["frames"]) == 2
+    assert result["frames"][0]["origins"] == ["exceptions[0].frames[0]", "exceptions[0].frames[1]"]
+    mapped = candidate(result)
+    assert mapped["line"] == mapped["production_counterparts"][0]["line"] == 6
+    assert mapped["context"] == mapped["production_counterparts"][0]["context"] == ""
+    assert sum("context character limit" in note for note in result["notes"]) == 1
+    assert result["frames"][1]["candidates"] == []
+    assert "source_bytes_exhausted" in result["frames"][1]["notes"]
+    assert json.dumps(result).count("Source candidate byte budget exhausted") == 1
+
+
+def test_model_stack_references_round_trip_every_native_fact_and_order(tmp_path):
+    production, release = snapshots(tmp_path)
+    put(production)
+    put(release)
+    stack = [frame(), frame(line=7), frame(line="7"), frame(registers={"pc": "0x1234"})]
+    event = {
+        "blameFrame": stack[1],
+        "exceptions": [{"type": "OutOfMemoryError", "message": "allocation failed", "frames": stack}],
+        "threads": [{"name": "main", "blamed": True, "frames": stack},
+                    {"name": "worker", "frames": list(reversed(stack))},
+                    {"name": "empty", "frames": []}, {"name": "partial", "frames": [None, stack[0]]}],
+        "errors": [{"code": "native", "frames": stack}],
+        "breadcrumbs": [{"title": "compact", "params": {"promotion_id": "books"}}],
+        "customKeys": {"pane": "compact"},
+    }
+    before = json.dumps(event)
+    trace = RepositorySources(production, release).trace(event)
+    projected = model_event(event, trace)
+    assert projected["exceptions"][0]["frames"]["$frame_refs"] == [
+        next(index for index, entry in enumerate(trace["frames"]) if entry["frame"] == value)
+        for value in stack
+    ]
+    restored = json.loads(json.dumps(projected))
+    restored["blameFrame"] = trace["frames"][restored["blameFrame"]["$frame_ref"]]["frame"]
+    for collection in ("exceptions", "threads", "errors"):
+        for group in restored[collection]:
+            reference = group.get("frames")
+            if isinstance(reference, dict) and "$frame_refs" in reference:
+                group["frames"] = [trace["frames"][index]["frame"] for index in reference["$frame_refs"]]
+    assert restored == event
+    assert json.dumps(event) == before

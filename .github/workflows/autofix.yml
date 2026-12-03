@@ -112,6 +112,9 @@ jobs:
     needs: collect
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,6 +136,18 @@ jobs:
       - uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+      - name: Release downloaded dependency caches before allocating AVD userdata
+        run: python -m pip cache purge
+      - name: Restore this run's encrypted replay plan without another model charge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PLAN_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "crash-replay-plan" and .expired == false)] | sort_by(.id) | last | .id // empty')
+          if test -n "$PLAN_ID"; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$PLAN_ID/zip" > "$RUNNER_TEMP/plan.zip"
+            unzip -j "$RUNNER_TEMP/plan.zip" plan.enc -d "$RUNNER_TEMP/cached-plan"
+          fi
       - name: Retrieve the original APK and plan from the recorded breadcrumbs
         id: prepare
         env:
@@ -140,8 +155,21 @@ jobs:
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
           CRASHLYTICS_OPENAI_API_KEY: ${{ secrets.CRASHLYTICS_OPENAI_API_KEY }}
         run: |
+          PLAN_ARGS=()
+          if test -f "$RUNNER_TEMP/cached-plan/plan.enc"; then
+            PLAN_ARGS=(--plan-in "$RUNNER_TEMP/cached-plan/plan.enc")
+          fi
           python -m crashfix.avd prepare --evidence "$RUNNER_TEMP/evidence/evidence.enc" \
-            --work "$RUNNER_TEMP/reproduction"
+            --work "$RUNNER_TEMP/reproduction" "${PLAN_ARGS[@]}"
+      - name: Persist the validated plan before starting the emulator
+        if: steps.prepare.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-replay-plan
+          path: ${{ runner.temp }}/reproduction/plan.enc
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Download the pinned observation server
         if: steps.prepare.outputs.ready == 'true'
         run: |
@@ -152,6 +180,7 @@ jobs:
           printf '%s  %s\n' 332f2ecba26e7498a3fa1f4553b55db4ae4e5e62a42616c8515e68154064db27 \
             "$RUNNER_TEMP/frida-server.xz" | sha256sum --check
           xz --decompress --stdout "$RUNNER_TEMP/frida-server.xz" > "$RUNNER_TEMP/frida-server"
+          rm "$RUNNER_TEMP/frida-server.xz"
       - name: Enable KVM access
         if: steps.prepare.outputs.ready == 'true'
         run: sudo chmod 666 /dev/kvm
@@ -160,6 +189,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ steps.prepare.outputs.api_level }}
+          emulator-build: '16970787'
           target: google_apis
           arch: x86_64
           profile: pixel_2

@@ -1,6 +1,7 @@
 """Bounded, read-only source tools over trusted immutable repository snapshots."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -38,10 +39,54 @@ _PRIVATE_NAMES = frozenset({
 _PRIVATE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
 _PACKAGE = re.compile(r"^\s*package\s+([\w`]+(?:\s*\.\s*[\w`]+)*)", re.MULTILINE)
 _DECLARATION = re.compile(r"\b(?:class|interface|object|record|enum)\s+([\w`]+)")
+_TRACE_NOTES = {
+    "source_bytes_exhausted": "Source candidate byte budget exhausted; matching is incomplete.",
+    "source_ambiguous": "Multiple package/symbol-compatible files remain; source-set/module ambiguity is unresolved.",
+    "filename_unconfirmed": "Filename-only matching is unconfirmed without a qualified deobfuscated package/symbol.",
+    "source_missing": "No compatible Kotlin/Java source found; missing/generated/obfuscated or external source remains possible.",
+    "candidate_limit": f"Only the first {MAX_CANDIDATES} ambiguous source candidates have context.",
+    "lookup_limit": "Source context/lookup limit reached; inspect this frame with read/search tools if needed.",
+    "release_unavailable": "Release source is unavailable for this frame; current candidates are unconfirmed, not release line mappings.",
+    "invalid_release_line": "Reported frame line is absent or outside this release file; no exact line mapping was made.",
+    "current_unconfirmed": "Current symbol context is not a confirmed occurrence line.",
+}
 
 
 class SourceError(ValueError):
     """Unsafe, inaccessible, unsupported, or oversized source access."""
+
+
+def model_event(event: dict, trace: dict) -> dict:
+    """Reference canonical trace frames without changing the native occurrence."""
+    frames = trace.get("frames", [])
+    indices = {origin: index for index, entry in enumerate(frames)
+               for origin in entry.get("origins", [])}
+    if not indices:
+        return event
+    result = dict(event)
+    blame = indices.get("blameFrame")
+    if blame is not None and frames[blame]["frame"] == event.get("blameFrame"):
+        result["blameFrame"] = {"$frame_ref": blame}
+    for collection in ("exceptions", "threads", "errors"):
+        groups = event.get(collection)
+        if not isinstance(groups, list):
+            continue
+        projected = []
+        for group_index, group in enumerate(groups):
+            values = group.get("frames") if isinstance(group, dict) else None
+            references = []
+            if isinstance(values, list) and values:
+                for frame_index, value in enumerate(values):
+                    index = indices.get(f"{collection}[{group_index}].frames[{frame_index}]")
+                    if index is None or frames[index]["frame"] != value:
+                        break
+                    references.append(index)
+                else:
+                    projected.append({**group, "frames": {"$frame_refs": references}})
+                    continue
+            projected.append(group)
+        result[collection] = projected
+    return result
 
 
 def _parts(path: str) -> tuple[str, ...]:
@@ -264,7 +309,7 @@ class RepositorySources:
         notes = []
         for path in candidates:
             if byte_budget[0] <= 0:
-                notes.append("Source candidate byte budget exhausted; matching is incomplete.")
+                notes.append("source_bytes_exhausted")
                 break
             try:
                 text = self._load(checkout, path, byte_budget=byte_budget)
@@ -287,13 +332,13 @@ class RepositorySources:
                     continue
             found.append((path, text, package))
         if len(found) > 1:
-            notes.append("Multiple package/symbol-compatible files remain; source-set/module ambiguity is unresolved.")
+            notes.append("source_ambiguous")
         if found and "." not in symbol:
-            notes.append("Filename-only matching is unconfirmed without a qualified deobfuscated package/symbol.")
+            notes.append("filename_unconfirmed")
         if not found:
-            notes.append("No compatible Kotlin/Java source found; missing/generated/obfuscated or external source remains possible.")
+            notes.append("source_missing")
         if len(found) > MAX_CANDIDATES:
-            notes.append(f"Only the first {MAX_CANDIDATES} ambiguous source candidates have context.")
+            notes.append("candidate_limit")
         return found[:MAX_CANDIDATES], notes
 
     @staticmethod
@@ -352,10 +397,18 @@ class RepositorySources:
         if not has_release:
             notes.append("No release snapshot is available: production source is unconfirmed and reported frame line numbers are not applied to it.")
         frames = []
+        by_frame = {}
+        note_definitions = {}
         contextualized = 0
         lookups = 0
         context_chars = 0
         byte_budget = [MAX_TRACE_READ_BYTES]
+
+        def add_notes(target: dict, codes: list[str]) -> None:
+            for code in codes:
+                note_definitions[code] = _TRACE_NOTES[code]
+                if code not in target["notes"]:
+                    target["notes"].append(code)
 
         def context(text: str, line: int | None) -> str:
             nonlocal context_chars
@@ -367,20 +420,27 @@ class RepositorySources:
             context_chars += len(result)
             return result
 
-        for origin, frame, blamed_group in records:
-            entry = {"origin": origin, "frame": frame, "candidates": [], "notes": []}
+        for origin, frame, _ in records:
+            # Only exact JSON frame data coalesces; ownership, blame, line types,
+            # and any additional crash facts remain distinct.
+            key = json.dumps(frame, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            if key in by_frame:
+                by_frame[key]["origins"].append(origin)
+                continue
+            entry = {"origins": [origin], "frame": frame, "candidates": [], "notes": []}
+            by_frame[key] = entry
             frames.append(entry)
             if contextualized >= MAX_TRACE_CONTEXTS or lookups >= MAX_TRACE_LOOKUPS:
-                entry["notes"].append("Source context/lookup limit reached; inspect this frame with read/search tools if needed.")
+                add_notes(entry, ["lookup_limit"])
                 continue
             lookups += 1
             located, location_notes = self._locate(checkout, frame, byte_budget)
-            entry["notes"].extend(location_notes)
+            add_notes(entry, location_notes)
             if not located and has_release:
                 current, current_notes = self._locate("production", frame, byte_budget)
-                entry["notes"].append("Release source is unavailable for this frame; current candidates are unconfirmed, not release line mappings.")
+                add_notes(entry, ["release_unavailable"])
                 located = current
-                entry["notes"].extend(current_notes)
+                add_notes(entry, current_notes)
                 frame_checkout = "production"
             else:
                 frame_checkout = checkout
@@ -398,13 +458,13 @@ class RepositorySources:
                              "context": context(text, line or (symbol_lines[0] if symbol_lines else None)),
                              "notes": []}
                 if not valid and frame_checkout == "release":
-                    candidate["notes"].append("Reported frame line is absent or outside this release file; no exact line mapping was made.")
+                    add_notes(candidate, ["invalid_release_line"])
                 if frame_checkout == "production":
-                    candidate["notes"].append("Current symbol context is not a confirmed occurrence line.")
+                    add_notes(candidate, ["current_unconfirmed"])
                 if frame_checkout == "release":
                     counterparts, counterpart_notes = self._locate("production", frame, byte_budget)
                     candidate["production_counterparts"] = []
-                    candidate["notes"].extend(counterpart_notes)
+                    add_notes(candidate, counterpart_notes)
                     for current_path, current_text, current_package in counterparts:
                         current_line, mapping = self._current_line(text, current_text, line)
                         current_symbols = _symbol_lines(current_text, _symbol(frame))
@@ -420,7 +480,7 @@ class RepositorySources:
             if self._walk_limited[name]:
                 notes.append(f"{name} file enumeration reached its safety bound; source search is incomplete.")
         return {"checkouts": {"production": "production", "release": "release" if has_release else None},
-                "frames": frames, "notes": notes,
+                "frames": frames, "notes": notes, "note_definitions": note_definitions,
                 "limits": {"contextualized_frames": contextualized, "max_contextualized_frames": MAX_TRACE_CONTEXTS,
                            "max_frame_lookups": MAX_TRACE_LOOKUPS, "max_context_characters": MAX_TRACE_CHARS,
                            "max_trace_read_bytes": MAX_TRACE_READ_BYTES,

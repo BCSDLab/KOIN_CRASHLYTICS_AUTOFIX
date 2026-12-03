@@ -109,7 +109,9 @@ def _candidate(entry: dict, alert: Alert, log_name: str, lower: int, upper: int)
             or parts[2] != "apps" or parts[3] != alert.app_id
             or parts[4] != "events" or not parts[5]):
         return None
-    if event.get("eventId") != parts[5]:
+    # The resource's final component is opaque; Android export includes a session prefix.
+    event_id = event.get("eventId")
+    if not isinstance(event_id, str) or not event_id:
         return None
     # eventTime is a device clock, and LogEntry.timestamp need not be server receipt.
     try:
@@ -119,6 +121,67 @@ def _candidate(entry: dict, alert: Alert, log_name: str, lower: int, upper: int)
     if not lower <= received <= upper:
         return None
     return received, name, event
+
+
+def _device_logs(session, project_id, alert, event, deadline, clock):
+    """Join only device records belonging to the selected native occurrence."""
+    log_name = f"projects/{project_id}/logs/firebasecrashlytics.googleapis.com%2Fdevice_logs"
+    session_id = event.get("sessionId")
+    filters = [
+        f"logName = {json.dumps(log_name)}",
+        'resource.type = "firebasecrashlytics.googleapis.com/App"',
+        f"resource.labels.app_id = {json.dumps(alert.app_id)}",
+        f"jsonPayload.eventId = {json.dumps(event['eventId'])}",
+    ]
+    if session_id:
+        filters.append(f"jsonPayload.sessionId = {json.dumps(session_id)}")
+    base = {"resourceNames": [f"projects/{project_id}"], "filter": "\n".join(filters),
+            "orderBy": "timestamp asc", "pageSize": PAGE_SIZE}
+    breadcrumbs, logs = [], []
+    fields = (("breadcrumb", "eventTime", breadcrumbs), ("log", "logTime", logs))
+    token = ""
+    seen_tokens, seen_entries = set(), set()
+    for _ in range(MAX_PAGES):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise EvidenceQueryLimit("Cloud Logging device evidence query exceeded its time budget")
+        body = dict(base)
+        if token:
+            body["pageToken"] = token
+        result = _request(session, body, min(REQUEST_TIMEOUT, remaining))
+        for entry in result.get("entries", []):
+            payload, resource = entry.get("jsonPayload"), entry.get("resource")
+            if not isinstance(payload, dict) or not isinstance(resource, dict):
+                continue
+            labels = resource.get("labels")
+            if (entry.get("logName") != log_name
+                    or resource.get("type") != "firebasecrashlytics.googleapis.com/App"
+                    or not isinstance(labels, dict) or labels.get("app_id") != alert.app_id
+                    or payload.get("eventId") != event["eventId"]
+                    or session_id and payload.get("sessionId") != session_id):
+                continue
+            identifier = entry.get("insertId")
+            if isinstance(identifier, str) and identifier:
+                if identifier in seen_entries:
+                    continue
+                seen_entries.add(identifier)
+            for field, timestamp, destination in fields:
+                value = payload.get(field)
+                if not isinstance(value, dict):
+                    continue
+                try:
+                    observed = _timestamp_ns(value.get(timestamp))
+                except (TypeError, ValueError) as exc:
+                    raise EvidenceAPIError("Cloud Logging returned an invalid device evidence timestamp") from exc
+                destination.append((observed, copy.deepcopy(value)))
+        token = result.get("nextPageToken", "")
+        if not token:
+            return ([value for _, value in sorted(breadcrumbs, key=lambda item: item[0])],
+                    [value for _, value in sorted(logs, key=lambda item: item[0])])
+        if token in seen_tokens:
+            raise EvidenceQueryLimit("Cloud Logging repeated a device evidence pagination token")
+        seen_tokens.add(token)
+    raise EvidenceQueryLimit(f"Cloud Logging device evidence query exceeded {MAX_PAGES} pages")
 
 
 def fetch_event(session, project_id: str, alert: Alert, *, wait_seconds=300,
@@ -188,6 +251,8 @@ def fetch_event(session, project_id: str, alert: Alert, *, wait_seconds=300,
         if matches:
             received, name, event = max(matches.values(), key=lambda item: (item[0], item[1]))
             selected = copy.deepcopy(event)
+            selected["breadcrumbs"], selected["logs"] = _device_logs(
+                session, project_id, alert, selected, request_deadline, clock)
             selected["_selection"] = {
                 "method": "latest_server_received_at_or_before_alert",
                 "matched": {"app_id": alert.app_id, "issue_id": alert.issue_id,

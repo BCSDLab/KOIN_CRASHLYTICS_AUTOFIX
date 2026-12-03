@@ -27,7 +27,7 @@ def frames():
 
 def occurrence(alert, kind="nonfatal", message="HTTP 401"):
     return {
-        "name": f"projects/123/apps/{alert.app_id}/events/event-1", "eventId": "event-1",
+        "name": f"projects/123/apps/{alert.app_id}/events/sdk-session_event-1", "eventId": "event-1",
         "issue": {"id": alert.issue_id}, "version": {"displayVersion": alert.app_version, "buildVersion": "45"},
         "type": {"nonfatal": "NON_FATAL", "fatal": "FATAL", "anr": "ANR"}[kind],
         "operatingSystem": {"displayVersion": "13"},
@@ -139,7 +139,11 @@ class Device:
         self.emitted = False
         monkeypatch.setattr(replay, "_run", self.run)
         monkeypatch.setattr(replay, "_start", self.start)
-        monkeypatch.setattr(replay.time, "sleep", lambda seconds: None)
+        self.now = 0.0
+        monkeypatch.setattr(replay, "time", SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep))
+
+    def sleep(self, seconds):
+        self.now += seconds
 
     def start(self, argv, output):
         self.starts.append(argv)
@@ -345,6 +349,25 @@ def test_resource_id_cannot_hide_destructive_visible_control(tmp_path, monkeypat
     assert not any(cmd[3:6] == ["shell", "input", "tap"] for cmd in device.commands)
 
 
+@pytest.mark.parametrize("label", ["Schedules", "Next page", "Refresh"])
+def test_schedule_controls_are_bounded_safe_navigation(alert, label):
+    selected = action(selector={"attribute": "text", "value": label})
+    selected_plan = plan(selected)
+    assert replay._validate_plan(selected_plan, occurrence(alert)) == selected_plan
+    xml = XML.replace('text="홈"', f'text="{label}"')
+    assert replay._tap_target(xml, selected["selector"]) is not None
+
+
+@pytest.mark.parametrize("label", ["Button", "Purchase", "Delete", "Schedules purchase", "Refresh payment"])
+def test_schedule_allowlist_does_not_admit_generic_or_destructive_controls(alert, label):
+    selected = action(selector={"attribute": "text", "value": label})
+    with pytest.raises(replay.ReproductionError):
+        replay._validate_plan(plan(selected), occurrence(alert))
+    xml = XML.replace('text="홈"', f'text="{label}"')
+    with pytest.raises(replay.ReproductionError):
+        replay._tap_target(xml, selected["selector"])
+
+
 def test_scroll_is_real_bounded_input_in_current_scrollable_container(tmp_path, monkeypatch, alert):
     event = occurrence(alert)
     device = Device(monkeypatch)
@@ -446,7 +469,10 @@ def model_call(name, arguments, call_id="call-1"):
 
 
 def model_output(*items):
-    return {"status": "completed", "output": list(items)}
+    return {"status": "completed", "usage": {
+        "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0}}, "output": list(items)}
 
 
 def model_answer(value):
@@ -611,3 +637,261 @@ def test_replay_upload_optout_is_valid_sdk_preferences_not_broken_xml(tmp_path, 
     option = preferences.find("boolean[@name='firebase_crashlytics_collection_enabled']")
     assert option is not None and option.get("value") == "false"
     assert "emulator_crash_uploads_disabled" in result["limitations"]
+
+
+@pytest.mark.parametrize("message", ["HTTP 401", "HTTP 403"])
+@pytest.mark.parametrize("native_line", [None, 31])
+def test_synthetic_and_native_frames_preserve_same_error_matching(alert, message, native_line):
+    event = occurrence(alert, "fatal")
+    error = event["exceptions"][0]
+    error.pop("reason")
+    error.update(exceptionMessage="HTTP 401", subtitle="HTTP 401")
+    native = {"symbol": "java.lang.reflect.Method.invoke", "file": "Method.java"}
+    if native_line is not None:
+        native["line"] = str(native_line)
+    error["frames"].extend([
+        {"symbol": "in.koreatech.koin.Synthetic.run", "file": "D8$$SyntheticClass"},
+        native,
+    ])
+    log = runtime_log(message) + "".join(
+        f"12-02 10:00:00.123   123   123 E AndroidRuntime: \tat {frame}\n"
+        for frame in ("in.koreatech.koin.Synthetic.run(D8$$SyntheticClass:0)",
+                      "java.lang.reflect.Method.invoke(Native Method)")
+    )
+    observation = next(replay._fatal_observations(ready(), log))
+    report = report_for(alert, event, observation)
+    assert replay.verify_report(alert, event, report) is (message == "HTTP 401" and native_line is None)
+
+
+@pytest.mark.parametrize("failure_kind", ["timeout", "unavailable"])
+def test_readonly_hierarchy_failure_does_not_repeat_input(tmp_path, monkeypatch, alert, failure_kind):
+    device = Device(monkeypatch)
+    original_run = replay._run
+    failed = False
+    def query(argv, **kwargs):
+        nonlocal failed
+        if argv[3:] == ["shell", "uiautomator", "dump", "/sdcard/crashfix-window.xml"] and not failed:
+            failed = True
+            if failure_kind == "timeout":
+                raise replay.subprocess.TimeoutExpired(argv, 8)
+            raise replay.ReproductionError("Private device output must stay sealed")
+        return original_run(argv, **kwargs)
+    monkeypatch.setattr(replay, "_run", query)
+    event = occurrence(alert)
+    report = run_attempt(tmp_path, alert, event)
+    assert replay.verify_report(alert, event, report)
+    assert sum(command[3:6] == ["shell", "input", "tap"] for command in device.commands) == 1
+    assert "Private device output" not in json.dumps(report)
+    failures = list((tmp_path / "private").glob("*.failure.txt"))
+    assert {path.stat().st_mode & 0o777 for path in failures} == {0o600}
+
+
+def test_many_source_rounds_with_opaque_reasoning_use_reported_tokens(alert):
+    event = occurrence(alert)
+    event['logs'] = ['完整 evidence ' * 3000]
+    rounds = []
+    for index in range(4):
+        response = model_output(
+            {'type': 'reasoning', 'id': f'reason-{index}', 'summary': [],
+             'encrypted_content': str(index) * 70_000},
+            read_call())
+        response['usage']['input_tokens_details']['cached_tokens'] = 90
+        response['usage']['output_tokens_details']['reasoning_tokens'] = 10
+        rounds.append(response)
+    selected = plan(action(source_refs=[{'checkout': 'production', 'path': 'app/src/Home.kt', 'start': 1, 'end': 1}]))
+    sources = Sources()
+    session = Session([*rounds, model_answer(selected)])
+    assert replay.create_plan(session, 'key', 'model', alert, event, sources) == selected
+    assert len(session.requests) == 5
+    assert sources.reads == [('production', 'app/src/Home.kt', 1, 20)] * 4
+    for index, (_, request) in enumerate(session.requests):
+        body = request['json']
+        assert json.loads(body['input'][0]['content'])['event'] == event
+        assert body['store'] is False
+        assert body['include'] == ['reasoning.encrypted_content']
+        assert 'previous_response_id' not in body
+        assert [item for item in body['input'] if item.get('type') == 'reasoning'] == [
+            response['output'][0] for response in rounds[:index]]
+        assert len([item for item in body['input'] if item.get('type') == 'function_call_output']) == index
+
+
+@pytest.mark.parametrize('limit', ['MAX_INPUT_TOKENS', 'MAX_OUTPUT_TOKENS'])
+def test_cumulative_tokens_including_cached_input_stop_next_planning_call(alert, monkeypatch, limit):
+    monkeypatch.setattr(replay, limit, 200 if limit == 'MAX_INPUT_TOKENS' else 40)
+    response = model_output(read_call())
+    response['usage']['input_tokens_details']['cached_tokens'] = 100
+    response['usage']['output_tokens_details']['reasoning_tokens'] = 20
+    session = Session([response, response, model_answer(plan())])
+    with pytest.raises(replay.ReproductionError, match='token budget exhausted'):
+        replay.create_plan(session, 'private-key', 'model', alert, occurrence(alert), Sources())
+    assert len(session.requests) == 2
+
+
+def test_remaining_output_tokens_cap_next_planning_request(alert, monkeypatch):
+    monkeypatch.setattr(replay, 'MAX_OUTPUT_TOKENS', 50)
+    session = Session([model_output(read_call()), model_answer(plan())])
+    assert replay.create_plan(session, 'key', 'model', alert, occurrence(alert), Sources()) == plan()
+    assert [request['json']['max_output_tokens'] for _, request in session.requests] == [50, 30]
+
+
+@pytest.mark.parametrize('reported', [None, {}, {'input_tokens': 100, 'output_tokens': 20, 'total_tokens': 120}])
+def test_missing_or_incomplete_usage_cannot_bypass_replay_budget(alert, reported):
+    response = model_output(read_call())
+    response['usage'] = reported
+    session = Session([response])
+    sources = Sources()
+    with pytest.raises(replay.ReproductionError, match='Malformed Responses usage'):
+        replay.create_plan(session, 'private-key', 'model', alert, occurrence(alert), sources)
+    assert len(session.requests) == 1
+    assert not sources.reads
+
+
+def test_planning_request_wire_bound_rejects_before_sending(alert):
+    event = occurrence(alert)
+    event['logs'] = ['x' * 700_001]
+    session = Session([])
+    with pytest.raises(replay.ReproductionError, match='request wire size'):
+        replay.create_plan(session, 'key', 'model', alert, event, Sources())
+    assert not session.requests
+
+
+def test_planning_response_wire_bound_is_independent_of_usage(alert):
+    response = model_output({'type': 'reasoning', 'encrypted_content': 'private-evidence' * 10_000}, read_call())
+    session = Session([response])
+    with pytest.raises(replay.ReproductionError, match='response wire size') as error:
+        replay.create_plan(session, 'private-key', 'model', alert, occurrence(alert), Sources())
+    assert len(session.requests) == 1
+    assert 'private-key' not in str(error.value)
+    assert 'private-evidence' not in str(error.value)
+
+
+def test_completed_paid_plan_is_not_discarded_at_input_budget_boundary(alert, monkeypatch):
+    monkeypatch.setattr(replay, "MAX_INPUT_TOKENS", 150)
+    selected = plan(action(source_refs=[{"checkout": "production", "path": "app/src/Home.kt", "start": 1, "end": 1}]))
+    session = Session([model_output(read_call()), model_answer(selected)])
+    assert replay.create_plan(session, "key", "model", alert, occurrence(alert), Sources()) == selected
+    assert len(session.requests) == 2
+
+
+@pytest.mark.parametrize("kind", ["fatal", "nonfatal"])
+def test_delayed_real_error_is_observed_without_repeating_ui_input(tmp_path, monkeypatch, alert, kind):
+    class DelayedDevice(Device):
+        pending = False
+
+        def emit(self):
+            self.pending = True
+
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            if self.pending and self.now >= 30:
+                super().emit()
+
+    device = DelayedDevice(monkeypatch, kind=kind)
+    event = occurrence(alert, kind)
+    result = run_attempt(tmp_path, alert, event)
+    assert result["status"] == "reproduced"
+    assert replay.verify_report(alert, event, result)
+    assert result["post_action_observation"]["seconds"] >= 30
+    assert result["post_action_observation"]["ended_by"] == "matching_evidence"
+    assert len([command for command in device.commands if command[3:6] == ["shell", "input", "tap"]]) == 1
+
+
+def test_unmatched_error_consumes_only_bounded_passive_observation(tmp_path, monkeypatch, alert):
+    device = Device(monkeypatch, kind="fatal", logs=runtime_log("HTTP 403"))
+    result = run_attempt(tmp_path, alert, occurrence(alert, "fatal"))
+    assert result["status"] == "not_reproduced"
+    assert result["post_action_observation"] == {"seconds": 60.0, "ended_by": "deadline"}
+    assert device.now <= replay.MAX_SECONDS
+    assert len([command for command in device.commands if command[3:6] == ["shell", "input", "tap"]]) == 1
+
+
+@pytest.mark.parametrize("kind", ["fatal", "nonfatal"])
+def test_long_oom_stack_matches_volatile_art_diagnostics_but_rejects_different_tail(alert, kind):
+    stack = [{"symbol": f"androidx.compose.runtime.Frame{index}.measure", "file": "Pager.kt", "line": index + 1}
+             for index in range(115)] + [frames()[1]]
+    message = ("Failed to allocate a 35960 byte allocation with 1359616 free bytes and 1327KB until OOM, "
+               "target footprint 201326592, growth limit 201326592; giving up on allocation because <1% of heap free after GC.")
+    observed_message = ("Failed to allocate a 52800 byte allocation with 24576 free bytes and 24KB until OOM, "
+                        "target footprint 268435456, growth limit 268435456; giving up on allocation because <1% of heap free after GC.")
+    event = occurrence(alert, kind)
+    event["exceptions"] = [{"type": "java.lang.OutOfMemoryError", "reason": message, "frames": stack}]
+    if kind == "nonfatal":
+        record = captured(errors=[{"type": "java.lang.OutOfMemoryError", "message": observed_message, "frames": stack}])
+        observation = next(replay._nonfatal_observations(ready(), [record]))
+    else:
+        lines = ["FATAL EXCEPTION: main", f"Process: {replay.PACKAGE}, PID: 123",
+                 "java.lang.OutOfMemoryError: " + observed_message]
+        lines.extend(f"\tat {item['symbol']}({item['file']}:{item['line']})" for item in stack)
+        log = "".join(f"12-02 10:00:00.123   123   123 E AndroidRuntime: {line}\n" for line in lines)
+        observation = next(replay._fatal_observations(ready(), log))
+    result = report_for(alert, event, observation)
+    assert replay.verify_report(alert, event, result)
+    result["observation"]["exceptions"][0]["frames"][-1] = {
+        "symbol": "in.koreatech.koin.OtherScreen.load", "file": "OtherScreen.kt", "line": 34,
+    }
+    assert not replay.verify_report(alert, event, result)
+
+
+@pytest.mark.parametrize("exception_type,first,second", [
+    ("java.lang.IllegalStateException",
+     "Failed to allocate a 10 byte allocation with 100 free bytes and 1KB until OOM, target footprint 1000, growth limit 1000",
+     "Failed to allocate a 20 byte allocation with 200 free bytes and 2KB until OOM, target footprint 2000, growth limit 2000"),
+    ("java.lang.OutOfMemoryError", "Bitmap size exceeds VM budget: 10", "Bitmap size exceeds VM budget: 20"),
+])
+def test_only_recognized_art_oom_telemetry_is_normalized(alert, exception_type, first, second):
+    event = occurrence(alert)
+    event["exceptions"] = [{"type": exception_type, "reason": first, "frames": frames()}]
+    result = nonfatal_report(alert, event, captured(errors=[{"type": exception_type, "message": second, "frames": frames()}]))
+    assert not replay.verify_report(alert, event, result)
+
+
+def test_captured_art_oom_reproduces_across_internal_composition_path_variation(alert):
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "art_allocation_oom.json").read_text())
+    event = occurrence(alert, "fatal")
+    event["exceptions"] = fixture["expected"]
+    record = captured(errors=fixture["observed"])
+    observation = next(replay._nonfatal_observations(ready(), [record]))
+    observation.update(kind="fatal", capture="android_runtime", fatal_header=True,
+                       runtime_process={"package": replay.PACKAGE, "pid": 123})
+    result = report_for(alert, event, observation)
+    assert len(event["exceptions"][0]["frames"]) == 116
+    assert len(observation["exceptions"][0]["frames"]) == 128
+    assert replay.verify_report(alert, event, result)
+
+    changed_caller = copy.deepcopy(result)
+    changed_caller["observation"]["exceptions"][0]["frames"][-1]["symbol"] = "in.koreatech.koin.OtherScreen.load"
+    assert not replay.verify_report(alert, event, changed_caller)
+    changed_fault = copy.deepcopy(result)
+    changed_fault["observation"]["exceptions"][0]["frames"][0]["symbol"] = "java.nio.ByteBuffer.allocate"
+    assert not replay.verify_report(alert, event, changed_fault)
+    missing_more = copy.deepcopy(result)
+    del missing_more["observation"]["exceptions"][0]["frames"][50:53]
+    assert not replay.verify_report(alert, event, missing_more)
+
+
+def test_art_wrapper_tolerance_never_drops_or_shifts_application_frames(alert):
+    message = ("Failed to allocate a 20 byte allocation with 200 free bytes and 2KB until OOM, "
+               "target footprint 2000, growth limit 2000")
+    stack = [{"symbol": f"androidx.compose.runtime.Layer{index}.compose", "file": "Layer.kt", "line": index + 1}
+             for index in range(20)]
+    stack[10] = frames()[0]
+    event = occurrence(alert)
+    event["exceptions"] = [{"type": "java.lang.OutOfMemoryError", "reason": message, "frames": stack}]
+    for mutation in ("missing", "line"):
+        changed = copy.deepcopy(stack)
+        if mutation == "missing":
+            del changed[10]
+        else:
+            changed[10]["line"] += 1
+        record = captured(errors=[{"type": "java.lang.OutOfMemoryError", "message": message, "frames": changed}])
+        assert not replay.verify_report(alert, event, nonfatal_report(alert, event, record))
+
+
+def test_art_oom_cannot_match_an_unidentifiable_repeated_generic_frame(alert):
+    message = ("Failed to allocate a 20 byte allocation with 200 free bytes and 2KB until OOM, "
+               "target footprint 2000, growth limit 2000")
+    stack = [{"symbol": "androidx.compose.runtime.Generic.compose", "file": "Generic.kt", "line": 1}] * 20
+    event = occurrence(alert)
+    event["exceptions"] = [{"type": "java.lang.OutOfMemoryError", "reason": message, "frames": stack}]
+    record = captured(errors=[{"type": "java.lang.OutOfMemoryError", "message": message, "frames": stack}])
+    assert not replay.verify_report(alert, event, nonfatal_report(alert, event, record))

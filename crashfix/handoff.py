@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .models import Alert
 
 _MAX_BYTES = 32 * 1024 * 1024
-_PURPOSES = {"evidence", "issue", "publication", "reproduction", "device-logs"}
+_PURPOSES = {"evidence", "issue", "publication", "reproduction", "device-logs", "replay-plan"}
 
 
 def _cipher(purpose: str, run_id: str | None):
@@ -77,7 +77,7 @@ def validate_evidence(value: dict, alert: Alert | None = None) -> dict:
         raise ValueError("Invalid occurrence identity fields")
     name = event["name"].split("/")
     if (len(name) != 6 or name[0] != "projects" or name[2] != "apps" or name[3] != recorded.app_id
-            or name[4] != "events" or name[5] != event["eventId"]
+            or name[4] != "events" or not name[5]
             or event["issue"].get("id") != recorded.issue_id
             or event["version"].get("displayVersion") != recorded.app_version):
         raise ValueError("Evidence occurrence identity mismatch")

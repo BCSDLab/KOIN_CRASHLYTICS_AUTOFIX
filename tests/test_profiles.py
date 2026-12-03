@@ -169,7 +169,7 @@ def test_profile_drives_constructed_issue_publication_and_notification_links(tmp
     url = f"https://console.firebase.google.com/project/{actual['project']}/crashlytics/app/android:{expected[2]}/issues/native-issue"
     assert actual["repositories"] == [expected[0]]
     assert actual["links"]["issue"]["url"] == f"https://github.com/{expected[0]}/issues/1"
-    assert f"[Crashlytics 이슈]({url})" in actual["links"]["issue_body"]
+    assert f"]({url})" in actual["links"]["issue_body"]
     assert actual["links"]["publication"] == url
     assert actual["links"]["notification"] == url
     assert actual["links"]["inconclusive_package"] == expected[2]

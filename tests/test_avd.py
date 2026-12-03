@@ -74,3 +74,17 @@ def test_encrypted_issue_checkpoint_can_be_prioritized_without_publication_artif
     assert result["status"] == "promoted" and result["priority"] == "high"
     assert {"name": "high priority"} in github.issue["labels"]
     assert not any("/pulls/" in path for _, path, _ in github.calls)
+
+
+@pytest.mark.parametrize("changed", ["occurrence", "production_sha"])
+def test_cached_plan_for_other_evidence_cannot_replay(tmp_path, key, changed):
+    bundle, sealed = evidence(tmp_path)
+    other = json.loads(json.dumps(bundle))
+    if changed == "occurrence":
+        other["event"]["breadcrumbs"] = [{"name": "different_user_path"}]
+    else:
+        other["production_sha"] = "2" * 40
+    recorded = tmp_path / "plan.enc"
+    handoff.seal({"evidence": other, "plan": {"actions": []}}, recorded, purpose="replay-plan")
+    with pytest.raises(ValueError, match="different occurrence or source"):
+        avd.prepare(sealed, tmp_path / "replay", SETTINGS, plan_in=recorded)

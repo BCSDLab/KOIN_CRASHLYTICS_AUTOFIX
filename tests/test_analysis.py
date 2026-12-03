@@ -63,12 +63,19 @@ def call(name, args, identifier):
     return {'type': 'function_call', 'name': name, 'arguments': json.dumps(args), 'call_id': identifier}
 
 
+def usage(input_tokens=100, output_tokens=20, cached_tokens=0, reasoning_tokens=0):
+    return {'input_tokens': input_tokens, 'output_tokens': output_tokens,
+            'total_tokens': input_tokens + output_tokens,
+            'input_tokens_details': {'cached_tokens': cached_tokens},
+            'output_tokens_details': {'reasoning_tokens': reasoning_tokens}}
+
+
 def inspection():
-    return {'id': 'response-1', 'status': 'completed', 'output': [call('read_file', {'checkout': 'production', 'path': p, 'start': 1, 'end': 240}, str(n)) for n, p in enumerate((SOURCE, TEST))]}
+    return {'id': 'response-1', 'status': 'completed', 'usage': usage(), 'output': [call('read_file', {'checkout': 'production', 'path': p, 'start': 1, 'end': 240}, str(n)) for n, p in enumerate((SOURCE, TEST))]}
 
 
 def answer(value=None):
-    return {'id': 'response-2', 'status': 'completed', 'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(value or proposal())}]}]}
+    return {'id': 'response-2', 'status': 'completed', 'usage': usage(), 'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(value or proposal())}]}]}
 
 
 @pytest.fixture
@@ -165,7 +172,7 @@ def test_untrusted_endpoint_rejected_before_sending_key(tmp_path, alert):
 def test_list_files_uses_repository_api(tmp_path, alert):
     sources = Sources(tmp_path)
     sources.list_files = lambda checkout: [SOURCE, TEST]
-    listing = {'id': 'listing', 'status': 'completed', 'output': [call('list_files', {'checkout': 'production'}, 'list')]}
+    listing = {'id': 'listing', 'status': 'completed', 'usage': usage(), 'output': [call('list_files', {'checkout': 'production'}, 'list')]}
     session = Session([listing, inspection(), answer()])
     assert analyze(session, 'key', 'model', alert, {}, sources) == proposal()
     tool = next(t for t in session.calls[0][1]['json']['tools'] if t['name'] == 'list_files')
@@ -238,8 +245,98 @@ def test_analysis_requires_complete_report_structure(value):
 
 def test_output_budget_fails_without_retry(tmp_path, alert, monkeypatch):
     import crashfix.analysis as module
-    monkeypatch.setattr(module, 'MAX_OUTPUT', 1)
+    monkeypatch.setattr(module, 'MAX_OUTPUT_TOKENS', 1)
     session = Session([inspection()])
     with pytest.raises(AnalysisError, match='budget'):
         analyze(session, 'key', 'model', alert, {}, Sources(tmp_path))
     assert len(session.calls) == 1
+
+
+def test_many_source_rounds_with_opaque_reasoning_use_reported_tokens(tmp_path, alert):
+    rounds = []
+    for index in range(6):
+        response = inspection()
+        response['usage'] = usage(cached_tokens=90, reasoning_tokens=10)
+        response['output'].insert(0, {'type': 'reasoning', 'id': f'reason-{index}',
+                                      'summary': [], 'encrypted_content': str(index) * 100_000})
+        rounds.append(response)
+    session = Session([*rounds, answer()])
+    event = {'logs': ['完整 evidence ' * 4000]}
+    assert analyze(session, 'key', 'model', alert, event, Sources(tmp_path)) == proposal()
+    assert len(session.calls) == 7
+    for index, (_, request) in enumerate(session.calls):
+        body = request['json']
+        assert json.loads(body['input'][0]['content'])['event'] == event
+        assert body['store'] is False
+        assert body['include'] == ['reasoning.encrypted_content']
+        assert 'previous_response_id' not in body
+        reasoning = [item for item in body['input'] if item.get('type') == 'reasoning']
+        assert reasoning == [response['output'][0] for response in rounds[:index]]
+        assert len([item for item in body['input'] if item.get('type') == 'function_call_output']) == index * 2
+
+
+@pytest.mark.parametrize('limit', ['MAX_INPUT_TOKENS', 'MAX_OUTPUT_TOKENS'])
+def test_cumulative_tokens_including_cached_input_stop_next_call(tmp_path, alert, monkeypatch, limit):
+    import crashfix.analysis as module
+    monkeypatch.setattr(module, limit, 200 if limit == 'MAX_INPUT_TOKENS' else 40)
+    responses = [inspection(), inspection(), answer()]
+    for response in responses:
+        response['usage'] = usage(cached_tokens=100, reasoning_tokens=20)
+    session = Session(responses)
+    with pytest.raises(AnalysisError, match='token budget exhausted'):
+        analyze(session, 'private-key', 'model', alert, {}, Sources(tmp_path))
+    assert len(session.calls) == 2
+
+
+def test_remaining_output_tokens_cap_next_request(tmp_path, alert, monkeypatch):
+    import crashfix.analysis as module
+    monkeypatch.setattr(module, 'MAX_OUTPUT_TOKENS', 50)
+    session = Session([inspection(), answer()])
+    assert analyze(session, 'key', 'model', alert, {}, Sources(tmp_path)) == proposal()
+    assert [request['json']['max_output_tokens'] for _, request in session.calls] == [50, 30]
+
+
+@pytest.mark.parametrize('reported', [
+    None, {}, usage(input_tokens=True), usage(input_tokens=-1),
+    {**usage(), 'input_tokens': '100'},
+    {**usage(), 'total_tokens': 121},
+    {**usage(), 'input_tokens_details': None},
+    {**usage(), 'input_tokens_details': {}},
+    usage(cached_tokens=101), usage(cached_tokens=True),
+    {**usage(), 'output_tokens_details': {}},
+    usage(reasoning_tokens=21), usage(reasoning_tokens=-1),
+])
+def test_invalid_or_missing_usage_fails_closed_without_retry(tmp_path, alert, reported):
+    response = answer()
+    response['usage'] = reported
+    session = Session([response])
+    with pytest.raises(AnalysisError, match='Malformed Responses usage'):
+        analyze(session, 'private-key', 'model', alert, {}, Sources(tmp_path))
+    assert len(session.calls) == 1
+
+
+def test_request_wire_bound_rejects_before_sending_evidence(tmp_path, alert):
+    session = Session([])
+    with pytest.raises(AnalysisError, match='request wire size'):
+        analyze(session, 'private-key', 'model', alert, {'logs': ['x' * 1_000_001]}, Sources(tmp_path))
+    assert not session.calls
+
+
+def test_response_wire_bound_is_independent_of_small_usage(tmp_path, alert):
+    response = inspection()
+    response['output'].insert(0, {'type': 'reasoning', 'encrypted_content': 'private-evidence' * 20_000})
+    session = Session([response])
+    with pytest.raises(AnalysisError, match='response wire size') as error:
+        analyze(session, 'private-key', 'model', alert, {}, Sources(tmp_path))
+    assert len(session.calls) == 1
+    assert 'private-evidence' not in str(error.value)
+    assert 'private-key' not in str(error.value)
+
+
+def test_completed_paid_analysis_is_not_discarded_at_input_budget_boundary(tmp_path, alert, monkeypatch):
+    import crashfix.analysis as module
+
+    monkeypatch.setattr(module, "MAX_INPUT_TOKENS", 150)
+    session = Session([inspection(), answer()])
+    assert analyze(session, "key", "model", alert, {}, Sources(tmp_path)) == proposal()
+    assert len(session.calls) == 2

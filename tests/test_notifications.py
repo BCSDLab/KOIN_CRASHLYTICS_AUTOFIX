@@ -72,7 +72,8 @@ class GitHub:
         self.calls = []
         self.label = {'name': 'high priority', 'color': '123456', 'description': 'User metadata'}
         self.create_error = None
-        self.commit = {'sha': HEAD, 'author': {'login': self.bot_login}, 'committer': {'login': self.bot_login}}
+        self.commit = {'sha': HEAD, 'author': {'login': self.bot_login}, 'committer': {'login': 'web-flow'},
+                       'commit': {'verification': {'verified': True, 'reason': 'valid'}}}
         self.issue = {
             'number': 31, 'html_url': 'https://github.com/example/app/issues/31', 'state': 'open',
             'user': {'login': self.bot_login}, 'body': issue_marker(ALERT) + '\n원인 분석',
@@ -462,3 +463,14 @@ def test_non_reproduced_error_does_not_promote_analysis_issue(evidence):
     github = GitHub()
     assert promote_issue(github, ALERT, event, report, {'number': 31, 'url': 'https://github.com/example/app/issues/31'}) == {'status': 'not_reproduced'}
     assert not github.calls
+
+
+@pytest.mark.parametrize('verification', [
+    {}, {'verified': False, 'reason': 'valid'}, {'verified': True, 'reason': 'unknown_key'},
+])
+def test_unsigned_or_invalid_webflow_commit_is_not_promoted(evidence, publication, verification):
+    event, report = evidence
+    github = GitHub()
+    github.commit['commit']['verification'] = verification
+    assert promote(github, ALERT, event, report, publication)['status'] == 'publication_mismatch'
+    assert all(method == 'GET' for method, _, _ in github.calls)
