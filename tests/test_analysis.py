@@ -157,9 +157,10 @@ def test_tool_rounds_are_bounded(tmp_path, alert, monkeypatch):
     import crashfix.analysis as module
     monkeypatch.setattr(module, 'MAX_ROUNDS', 2)
     session = Session([inspection(), inspection()])
-    with pytest.raises(AnalysisError, match='round budget'):
+    with pytest.raises(AnalysisError, match='requested tools in the final analysis round'):
         analyze(session, 'key', 'model', alert, {}, Sources(tmp_path))
     assert len(session.calls) == 2
+    assert session.calls[-1][1]['json']['tool_choice'] == 'none'
 
 
 def test_untrusted_endpoint_rejected_before_sending_key(tmp_path, alert):
@@ -273,19 +274,82 @@ def test_many_source_rounds_with_opaque_reasoning_use_reported_tokens(tmp_path, 
         reasoning = [item for item in body['input'] if item.get('type') == 'reasoning']
         assert reasoning == [response['output'][0] for response in rounds[:index]]
         assert len([item for item in body['input'] if item.get('type') == 'function_call_output']) == index * 2
+        assert 'tool_choice' not in body
 
 
-@pytest.mark.parametrize('limit', ['MAX_INPUT_TOKENS', 'MAX_OUTPUT_TOKENS'])
-def test_cumulative_tokens_including_cached_input_stop_next_call(tmp_path, alert, monkeypatch, limit):
+def test_large_source_investigation_finishes_before_input_budget_exhaustion(tmp_path, alert):
+    sources = Sources(tmp_path)
+    event = {'breadcrumbs': [{'name': 'restaurant'}], 'exceptions': [{'frames': [{'symbol': 'Counter.value'}]}]}
+    paths = [f'app/src/main/java/example/feature{index}/Counter.kt' for index in range(500)]
+    sources.list_files = lambda checkout: paths
+    requests = 0
+    charged_input = 0
+
+    class MeteredSession:
+        def post(self, url, **kwargs):
+            nonlocal requests, charged_input
+            requests += 1
+            body = kwargs['json']
+            inputs = body['input']
+            outputs = [item for item in inputs if item.get('type') == 'function_call_output']
+            input_tokens = 35_000 + sum(len(item['output'].encode()) // 3 for item in outputs)
+            charged_input += input_tokens
+            assert charged_input < 250_000
+            if body.get('tool_choice') == 'none':
+                listing = json.loads(outputs[0]['output'])
+                assert listing['truncated'] is True
+                assert listing['results'] == paths[:len(listing['results'])]
+                assert 0 < len(listing['results']) < len(paths)
+                assert json.loads(inputs[0]['content'])['event'] == event
+                assert any('class Counter {}' in item['output'] for item in outputs[1:])
+                response = answer()
+            elif requests == 1:
+                response = {'output': [call('list_files', {'checkout': 'production'}, 'list')]}
+            else:
+                response = {'output': [call('read_file', {
+                    'checkout': 'production', 'path': SOURCE, 'start': 1, 'end': 20,
+                }, f'read-{requests}')]}
+            response['usage'] = usage(input_tokens=input_tokens, cached_tokens=input_tokens - 100)
+            return Response(response)
+
+    assert analyze(MeteredSession(), 'key', 'model', alert, event, sources) == proposal()
+    assert requests >= 3
+
+
+def test_exhausted_input_budget_including_cached_tokens_stops_next_call(tmp_path, alert, monkeypatch):
     import crashfix.analysis as module
-    monkeypatch.setattr(module, limit, 200 if limit == 'MAX_INPUT_TOKENS' else 40)
-    responses = [inspection(), inspection(), answer()]
+    monkeypatch.setattr(module, 'MAX_INPUT_TOKENS', 100)
+    response = inspection()
+    response['usage'] = usage(cached_tokens=100)
+    session = Session([response])
+    with pytest.raises(AnalysisError, match='token budget exhausted'):
+        analyze(session, 'private-key', 'model', alert, {}, Sources(tmp_path))
+    assert len(session.calls) == 1
+
+
+def test_exhausted_cumulative_output_budget_stops_next_call(tmp_path, alert, monkeypatch):
+    import crashfix.analysis as module
+    monkeypatch.setattr(module, 'MAX_OUTPUT_TOKENS', 40)
+    responses = [inspection(), inspection()]
     for response in responses:
-        response['usage'] = usage(cached_tokens=100, reasoning_tokens=20)
+        response['usage'] = usage(reasoning_tokens=20)
     session = Session(responses)
     with pytest.raises(AnalysisError, match='token budget exhausted'):
         analyze(session, 'private-key', 'model', alert, {}, Sources(tmp_path))
     assert len(session.calls) == 2
+
+
+def test_tool_limit_preserves_collected_source_for_final_analysis(tmp_path, alert, monkeypatch):
+    import crashfix.analysis as module
+    monkeypatch.setattr(module, 'MAX_TOOLS', 1)
+    sources = Sources(tmp_path)
+    (tmp_path / TEST).unlink()
+    session = Session([inspection(), answer()])
+    assert analyze(session, 'key', 'model', alert, {}, sources) == proposal()
+    body = session.calls[-1][1]['json']
+    assert body['tool_choice'] == 'none'
+    assert 'class Counter {}' in json.loads(body['input'][-2]['output'])['file']
+    assert 'Tool budget' in json.loads(body['input'][-1]['output'])['error']
 
 
 def test_remaining_output_tokens_cap_next_request(tmp_path, alert, monkeypatch):
