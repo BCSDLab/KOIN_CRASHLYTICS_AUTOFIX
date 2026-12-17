@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from crashfix import handoff, runner
+from crashfix import handoff, runner, verification
 from crashfix.github import GitHubError
 from crashfix.models import Alert
 from crashfix.verification import manifest_digest, verification_request, verified_candidate
@@ -208,6 +208,31 @@ def test_verification_requires_immutable_source_and_all_required_checks(tmp_path
     path.write_text(json.dumps(proof))
     with pytest.raises(ValueError):
         verified_candidate(value, runner.APP_REPOSITORY, path)
+
+
+@pytest.mark.parametrize("pairs,minutes", [(2, "36"), (31, "341")])
+def test_prepared_verification_budget_includes_each_module_and_cleanup(tmp_path, monkeypatch, pairs, minutes):
+    value = proposal()
+    if pairs > 2:
+        template = value["files"][1]["content"]
+        value["files"][1:] = [
+            {"path": f"feature/mod{index}/src/test/java/example/CounterTest.kt", "content": template}
+            for index in range(15)
+        ]
+        value["regression_tests"] = [{"path": item["path"], "behavior": "Retains callback behavior"}
+                                     for item in value["files"][1:]]
+    candidate = {"alert_identity": ALERT.identity, "base_sha": PARENT, "proposal": value}
+    encrypted, verifier_input, outputs = (tmp_path / name for name in ("candidate.enc", "input.json", "outputs"))
+    monkeypatch.setenv("CRASHLYTICS_GITHUB_APP_PRIVATE_KEY", "isolated-key")
+    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
+    monkeypatch.setenv("CRASHLYTICS_ALERT", ALERT.to_json())
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setattr("sys.argv", ["verify", "prepare", "--candidate", str(encrypted), "--output", str(verifier_input)])
+    handoff.seal(candidate, encrypted, purpose="candidate")
+    assert verification.main() == 0
+    assert dict(line.split("=", 1) for line in outputs.read_text().splitlines()) == {
+        "base": PARENT, "verification_minutes": minutes,
+    }
 
 
 def test_verified_no_baseline_is_disclosed_in_develop_pr(tmp_path, monkeypatch):

@@ -22,7 +22,7 @@ const gitEnv = { ...childEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1' }
 const JUNIT_TEST = /@(?:[A-Za-z_$][\w$]*\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory)\b/;
 const DOC_SYMLINK = /^(?:AGENTS\.md|GEMINI\.md|\.(?:claude|codex)\/skills\/[A-Za-z0-9_-]+)$/;
 function command(program, args, options = {}) {
-  const result = spawnSync(program, args, { env: childEnv, timeout: 600_000, maxBuffer: 32 * 1024 * 1024, ...options });
+  const result = spawnSync(program, args, { env: childEnv, timeout: 30_000, maxBuffer: 32 * 1024 * 1024, ...options });
   if (result.error || result.signal) throw new Error('Verification tool unavailable or timed out');
   return result;
 }
@@ -409,7 +409,7 @@ exit "$status"`
     ...selectors.flatMap((className) => ['--tests', className]),
   ];
   try {
-    const result = command('docker', args);
+    const result = command('docker', args, { timeout: test ? 300_000 : 600_000 });
     let noBaselineTests = false;
     if (!prepare) {
       const text = result.stdout.toString('utf8');
@@ -438,7 +438,7 @@ exit "$status"`
     return { status: result.status, noBaselineTests };
   } finally {
     // A killed Docker client must not leave a candidate running after timeout.
-    command('docker', ['rm', '--force', name]);
+    command('docker', ['rm', '--force', name], { timeout: 15_000 });
   }
 }
 function toolchain(image, profile, sdk) {

@@ -113,8 +113,13 @@ def main():
         os.fchmod(stream.fileno(), 0o600)
         json.dump({"request": request, "files": candidate["proposal"]["files"]}, stream, separators=(",", ":"))
     if os.environ.get("GITHUB_OUTPUT"):
+        regression_modules = {patch_module(test["path"]) for test in request["regression_tests"]}
+        changed_modules = {patch_module(item["path"]) for item in request["manifest"]}
+        # Two 5-minute tests and two 15-second cleanups per pair, plus static build and setup.
+        pairs = len(regression_modules) + len(changed_modules)
+        minutes = 15 + (21 * pairs + 1) // 2
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
-            stream.write(f"base={request['baseSha']}\n")
+            stream.write(f"base={request['baseSha']}\nverification_minutes={minutes}\n")
     return 0
 
 

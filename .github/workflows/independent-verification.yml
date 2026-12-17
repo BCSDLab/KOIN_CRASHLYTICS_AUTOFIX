@@ -20,7 +20,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash
@@ -64,9 +64,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.1'
-      - name: Assemble candidate and verify isolated Android snapshots
-        shell: bash
-        working-directory: ${{ github.workspace }}
+      - name: Assemble the candidate and prepare trusted dependencies
+        timeout-minutes: 15
         run: |
           export KOIN_VERIFY_SDK_DIR="${ANDROID_HOME:?GitHub runner Android SDK is unavailable}"
           export KOIN_VERIFY_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/koin-verifier-cache.XXXXXX")"
@@ -75,7 +74,13 @@ jobs:
             --output "$RUNNER_TEMP/verification-input.json"
           node "$verifier" --prepare --input "$RUNNER_TEMP/verification-input.json" \
             --output "$RUNNER_TEMP/preparation-proof.json"
-          node "$verifier" --input "$RUNNER_TEMP/verification-input.json" --output "$RUNNER_TEMP/verification-proof.json"
+          printf 'KOIN_VERIFY_CACHE_DIR=%s\n' "$KOIN_VERIFY_CACHE_DIR" >> "$GITHUB_ENV"
+      - name: Verify isolated Android snapshots
+        timeout-minutes: ${{ fromJSON(steps.handoff.outputs.verification_minutes) }}
+        run: |
+          export KOIN_VERIFY_SDK_DIR="${ANDROID_HOME:?GitHub runner Android SDK is unavailable}"
+          node verify/external-verify.mjs --input "$RUNNER_TEMP/verification-input.json" \
+            --output "$RUNNER_TEMP/verification-proof.json"
       - uses: actions/upload-artifact@v4
         with:
           name: crashlytics-independent-proof
