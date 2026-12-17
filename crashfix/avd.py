@@ -15,7 +15,6 @@ from .distribution import ApkUnavailable, download_apk
 from .github import app_client
 from .handoff import seal, seal_logs, unseal, validate_evidence
 from .models import Alert
-from .notifications import notify, promote, promote_issue
 from .reproduction import create_plan, reproduce, verify_report
 from .source import RepositorySources
 
@@ -147,78 +146,21 @@ def seal_result(work: Path) -> dict:
     return report
 
 
-def report(evidence: Path, result: Path, settings, *, operation: str, publication: Path | None = None, issue: Path | None = None) -> dict:
-    bundle = validate_evidence(unseal(evidence, purpose="evidence"))
-    alert, event = Alert.from_input(bundle["alert"]), bundle["event"]
-    if alert.app_id != settings.app_id:
-        raise ValueError("Report does not belong to the configured app")
-    reproduction = unseal(result, purpose="reproduction")
-    if operation == "notify":
-        run_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-        crash_url = (f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
-                     f"app/android:{BUNDLE_ID}/issues/{alert.issue_id}")
-        outcome = notify(requests.Session(), os.environ.get("SLACK_BOT_TOKEN", ""),
-                         os.environ.get("SLACK_CHANNEL_ID", ""), alert, event, reproduction, run_url, crash_url)
-        _summary("## 재현 Slack 알림\n\n결과: `" + outcome["status"] + "`\n\n"
-                 "`not_configured`는 미발송입니다. SLACK_BOT_TOKEN secret과 SLACK_CHANNEL_ID repository variable을 설정해야 합니다.")
-        if outcome["status"] not in {"sent", "not_configured", "not_reproduced"}:
-            raise RuntimeError("Slack notification failed: " + outcome["status"])
-        return outcome
-    if operation == "promote-issue":
-        if issue is None:
-            raise ValueError("Issue priority requires the analyzed issue artifact")
-        recorded = unseal(issue, purpose="issue")
-        if recorded.get("alert_identity") != alert.identity:
-            raise ValueError("Analyzed issue belongs to another alert")
-        github = app_client(settings, APP_REPOSITORY, {"issues": "write"})
-        outcome = promote_issue(github, alert, event, reproduction, recorded.get("issue"))
-        _summary("## 원인 분석 이슈 우선순위\n\n결과: `" + outcome["status"] + "`\n\n"
-                 "수정 PR 게시 실패와 무관하게 동일 오류가 재현된 분석 이슈에 `high priority`를 추가합니다.")
-        if outcome["status"] == "label_conflict":
-            raise RuntimeError("Issue priority label conflicts with an existing label")
-        return outcome
-    if operation != "promote" or publication is None:
-        raise ValueError("Priority reporting requires a publication artifact")
-    published = unseal(publication, purpose="publication")
-    if published.get("alert_identity") != alert.identity:
-        raise ValueError("Publication belongs to another alert")
-    github = app_client(settings, APP_REPOSITORY, {"contents": "read", "pull_requests": "write", "issues": "write"})
-    outcome = promote(github, alert, event, reproduction, published.get("publication"))
-    _summary("## 재현 오류 우선순위\n\n결과: `" + outcome["status"] + "`\n\n원본 오류 일치가 확인된 현재 수정 PR에만 `high priority`를 추가합니다.")
-    if outcome["status"] in {"publication_mismatch", "label_conflict"}:
-        raise RuntimeError("Priority label could not be safely applied: " + outcome["status"])
-    return outcome
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "replay", "seal", "notify", "promote", "promote-issue"))
-    parser.add_argument("--work", type=Path)
+    parser.add_argument("operation", choices=("prepare", "replay", "seal"))
+    parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
-    parser.add_argument("--result", type=Path)
-    parser.add_argument("--publication", type=Path)
-    parser.add_argument("--issue", type=Path)
     parser.add_argument("--plan-in", type=Path)
     args = parser.parse_args()
-    if args.operation in {"prepare", "replay", "seal"} and args.work is None:
-        parser.error("--work is required")
-    if args.operation in {"prepare", "notify", "promote", "promote-issue"} and args.evidence is None:
-        parser.error("--evidence is required")
-    if args.operation in {"notify", "promote", "promote-issue"} and args.result is None:
-        parser.error("--result is required")
-    if args.operation == "promote" and args.publication is None:
-        parser.error("--publication is required")
-    if args.operation == "promote-issue" and args.issue is None:
-        parser.error("--issue is required")
     if args.operation == "prepare":
+        if args.evidence is None:
+            parser.error("--evidence is required")
         prepare(args.evidence, args.work, load_settings(), plan_in=args.plan_in)
     elif args.operation == "replay":
         replay(args.work)
-    elif args.operation == "seal":
-        seal_result(args.work)
     else:
-        report(args.evidence, args.result, load_settings(), operation=args.operation,
-               publication=args.publication, issue=args.issue)
+        seal_result(args.work)
     return 0
 
 

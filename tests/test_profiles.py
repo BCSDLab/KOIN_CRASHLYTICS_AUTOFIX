@@ -144,18 +144,13 @@ def publication(github, alert, proposal, base_sha, proof, run_url, *, crashlytic
 candidate = {"alert_identity": alert.identity, "base_sha": bundle["production_sha"], "proposal": {}}
 with patch.multiple(runner, app_client=client, verified_candidate=lambda *args: {}, publish=publication):
     links["publication_result"] = runner.publish_candidate(alert, settings, candidate, Path("proof.json"), run_url)
-def notification(*args):
-    links["notification"] = args[-1]
-    return {"status": "not_configured"}
-with patch.object(avd, "unseal", side_effect=[bundle, {}]), patch.object(avd, "notify", side_effect=notification), patch.object(avd, "_summary"):
-    avd.report(Path("unused-evidence"), Path("unused-reproduction"), settings, operation="notify")
 links["inconclusive_package"] = avd._inconclusive(alert, event, "unavailable")["package"]
 print(json.dumps({"repositories": repositories, "links": links, "project": settings.project_id}))
 """
 
 
 @pytest.mark.parametrize("targets", [None, STAGE], ids=["production-defaults", "trusted-stage"])
-def test_profile_drives_publication_and_standalone_notification_links(tmp_path, targets):
+def test_profile_drives_publication_and_avd_package(tmp_path, targets):
     result = isolated(PUBLICATION, tmp_path, targets)
     assert result.returncode == 0, result.stderr
     actual = json.loads(result.stdout)
@@ -164,7 +159,6 @@ def test_profile_drives_publication_and_standalone_notification_links(tmp_path, 
     assert actual["repositories"] == [expected[0]]
     assert actual["links"]["publication_result"]["repository"] == expected[0]
     assert actual["links"]["publication"] == url
-    assert actual["links"]["notification"] == url
     assert actual["links"]["inconclusive_package"] == expected[2]
 
 

@@ -1,6 +1,5 @@
 """Publish verified changes to develop without changing an existing PR."""
 import hashlib
-import json
 import re
 from urllib.parse import quote
 
@@ -8,9 +7,6 @@ from .analysis import _is_test, validate_path, validate_proposal
 from .github import is_bot_commit
 from .verification import manifest_digest
 
-ANALYSIS_START = '<!-- Crashfix-Cause-Analysis:start -->'
-ANALYSIS_END = '<!-- Crashfix-Cause-Analysis:end -->'
-ISSUE_PREFIX = '<!-- Crashfix-Cause-Issue-v1:'
 FIREBASE_URL = re.compile(r'https://console\.firebase\.google\.com/project/[A-Za-z0-9-]+/crashlytics/app/android:[A-Za-z0-9_.]+/issues/[A-Za-z0-9_-]+')
 SHA = re.compile(r'[0-9a-f]{40}')
 
@@ -45,8 +41,7 @@ def _public(text):
 
 
 def _without_closing_commands(text):
-    # Related issues stay informational, even if model prose uses GitHub's
-    # closing syntax. Do not apply this to immutable v1 recovery records.
+    # Related issues stay informational, even if model prose uses GitHub's closing syntax.
     return re.sub(
         r'(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+'
         r'(?=(?:#[1-9][0-9]*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*|https://github\.com/))',
@@ -63,72 +58,6 @@ def _crash_url(alert, url):
     if not isinstance(url, str) or not FIREBASE_URL.fullmatch(url) or not url.endswith('/issues/' + quote(alert.issue_id, safe='')):
         raise PublicationError('Invalid authoritative Crashlytics issue URL')
     return url
-
-
-def _firebase_urls(body):
-    return set(re.findall('(' + FIREBASE_URL.pattern + r')(?=$|[\s)>\]`])', body))
-
-
-def issue_marker(alert):
-    binding = json.dumps([alert.app_id, alert.issue_id], separators=(',', ':'))
-    return ISSUE_PREFIX + hashlib.sha256(binding.encode()).hexdigest() + ' -->'
-
-
-def _descriptor(github, value, kind):
-    if not isinstance(value, dict) or set(value) != {'number', 'url'}:
-        raise PublicationError('Invalid ' + kind + ' descriptor')
-    number = value['number']
-    expected = 'https://github.com/' + github.repository + '/' + kind + '/' + str(number)
-    if type(number) is not int or number < 1 or value['url'] != expected:
-        raise PublicationError('Invalid ' + kind + ' URL or number')
-    return {'number': number, 'url': value['url']}
-
-
-def _legacy_matches(alert, body, crashlytics_url):
-    if ISSUE_PREFIX in body:
-        return False
-    if _firebase_urls(body) != {crashlytics_url}:
-        return False
-    # An unmarked bot issue needs the exact authoritative Firebase tuple.
-    return not re.search(r'Firebase app ID:\s*`(?!' + re.escape(alert.app_id) + r'`)[^`]+`', body)
-
-
-def _native_body(alert, body, crashlytics_url=None):
-    markers = re.findall(r'<!-- Crashfix-Cause-Issue-v1:[0-9a-f]{64} -->', body)
-    if markers != [issue_marker(alert)] or body.count(ISSUE_PREFIX) != 1:
-        raise PublicationError('Cause issue has a different native app/issue binding')
-    region = body
-    if ANALYSIS_START in body or ANALYSIS_END in body:
-        if (body.count(ANALYSIS_START) != 1 or body.count(ANALYSIS_END) != 1
-                or body.index(ANALYSIS_END) < body.index(ANALYSIS_START)):
-            raise PublicationError('Ambiguous managed cause analysis block')
-        region = body.split(ANALYSIS_START, 1)[1].split(ANALYSIS_END, 1)[0]
-    if crashlytics_url is not None and crashlytics_url not in _firebase_urls(region):
-        raise PublicationError('Cause issue has a different Firebase app tuple')
-
-
-def _issue_record(github, alert, descriptor, record, *, crashlytics_url=None):
-    descriptor = _descriptor(github, descriptor, 'issues')
-    if (not isinstance(record, dict) or 'pull_request' in record
-            or record.get('number') != descriptor['number']
-            or record.get('html_url') != descriptor['url']
-            or record.get('user', {}).get('login') != github.bot_login):
-        raise PublicationError('Cause issue is not an ordinary bot-owned issue')
-    body = record.get('body') or ''
-    if not isinstance(body, str):
-        raise PublicationError('Invalid cause issue body')
-    if ISSUE_PREFIX in body:
-        _native_body(alert, body, crashlytics_url)
-    elif crashlytics_url is None or not _legacy_matches(alert, body, crashlytics_url):
-        raise PublicationError('Cause issue has no verified native app/issue binding')
-    return record
-
-
-def validate_issue(github, alert, issue):
-    """Fetch and verify the ordinary bot issue before any additive mutation."""
-    descriptor = _descriptor(github, issue, 'issues')
-    record = github.rest('GET', _base(github) + '/issues/' + str(descriptor['number']))
-    return _issue_record(github, alert, descriptor, record)
 
 
 def _verified_files(proposal, base_sha, proof):
@@ -148,7 +77,11 @@ def _pull(github, pr, branch, head):
             or pr.get('head', {}).get('ref') != branch or pr.get('head', {}).get('sha') != head
             or pr.get('head', {}).get('repo', {}).get('full_name') != github.repository):
         raise PublicationError('Existing PR does not match the verified bot publication')
-    return _descriptor(github, {'number': pr.get('number'), 'url': pr.get('html_url')}, 'pull')
+    number = pr.get('number')
+    url = pr.get('html_url')
+    if type(number) is not int or number < 1 or url != f'https://github.com/{github.repository}/pull/{number}':
+        raise PublicationError('Invalid pull URL or number')
+    return {'number': number, 'url': url}
 
 
 def _body(alert, proposal, base_sha, proof, run_url, crashlytics_url):
