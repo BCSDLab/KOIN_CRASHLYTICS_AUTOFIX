@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const CLASS = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
+const BASELINE_CLASS = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
 const paths = JSON.parse(readFileSync(new URL('../crashfix/android-patch-paths.json', import.meta.url), 'utf8'));
 const exact = (pattern) => new RegExp(`^(?:${pattern})(?![\\s\\S])`);
 const relative = exact(paths.relative);
@@ -108,8 +109,8 @@ export function verificationModule(path) {
   return sourceRoot.exec(path)?.[1];
 }
 
-export function verificationTasks(path) {
-  const module = verificationModule(path).replaceAll('/', ':');
+export function verificationTasks(name) {
+  const module = name.replaceAll('/', ':');
   if (module === 'domain')
     return {
       test: ':domain:test',
@@ -125,12 +126,10 @@ export function verificationTasks(path) {
   };
 }
 
-export function regressionTask(path) {
-  return verificationTasks(path).test;
-}
+export const NO_BASELINE = 'no-existing-behavior-tests:';
 
 export function validateExternalProof(input, proof) {
-  const { tests, manifestSha256 } = validateExternalInput(input);
+  const { tests, modules, manifestSha256 } = validateExternalInput(input);
   if (
     !proof ||
     proof.baseSha !== input.baseSha ||
@@ -141,13 +140,26 @@ export function validateExternalProof(input, proof) {
     !Array.isArray(proof.unverifiedChecks)
   )
     throw new Error('Verification proof mismatch');
-  if (
-    proof.state === 'passed' &&
-    (!tests.every((test) => proof.passedChecks.includes(`base-fail-fixed-pass:${test.className}`)) ||
-      !proof.passedChecks.some((check) => check.startsWith('preserved-behavior:')) ||
-      !proof.passedChecks.includes('relevant-static-build'))
-  )
-    throw new Error('Missing executed verification checks');
+  if (proof.state === 'passed') {
+    const absent = new Set(proof.unverifiedChecks
+      .filter((check) => typeof check === 'string' && check.startsWith(NO_BASELINE))
+      .map((check) => check.slice(NO_BASELINE.length)));
+    const preserved = new Set();
+    const regressions = new Set(tests.map(({ path, className }) => `${verificationModule(path)}:${className}`));
+    const required = new Set(['relevant-static-build', ...[...regressions].map((name) => `base-fail-fixed-pass:${name}`)]);
+    for (const check of proof.passedChecks) {
+      if (required.delete(check)) continue;
+      const match = typeof check === 'string' && /^preserved-behavior:([^:]+):([^:]+)$/.exec(check);
+      if (!match || !modules.has(match[1]) || !BASELINE_CLASS.test(match[2]) || regressions.has(`${match[1]}:${match[2]}`))
+        throw new Error('Invalid executed verification check');
+      preserved.add(match[1]);
+    }
+    if (
+      required.size || [...absent].some((name) => !modules.has(name) || preserved.has(name)) ||
+      [...modules].some((name) => !absent.has(name) && !preserved.has(name))
+    )
+      throw new Error('Missing executed verification checks or invalid baseline coverage');
+  }
   const excluded = ['original-apk-avd-replay', 'full-android-build'];
   if (!excluded.every((check) => proof.unverifiedChecks.includes(check) && !proof.passedChecks.includes(check)))
     throw new Error('Excluded coverage must remain unverified');

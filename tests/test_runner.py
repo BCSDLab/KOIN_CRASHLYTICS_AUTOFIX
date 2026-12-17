@@ -103,8 +103,11 @@ def proof_for(candidate):
     request = verification_request(candidate, runner.APP_REPOSITORY)
     return {"state": "passed", "baseSha": request["baseSha"], "headSha": "9" * 40,
             "manifestSha256": manifest_digest(request["manifest"]),
-            "passedChecks": [*["base-fail-fixed-pass:" + test["className"] for test in request["regression_tests"]],
-                             "preserved-behavior:example.CounterExistingTest", "relevant-static-build"],
+            "passedChecks": [
+                *("base-fail-fixed-pass:" + test["path"].partition("/src/")[0] + ":" + test["className"]
+                  for test in request["regression_tests"]),
+                "preserved-behavior:koin:CounterExistingTest", "relevant-static-build",
+            ],
             "unverifiedChecks": ["original-apk-avd-replay", "full-android-build"]}
 
 
@@ -180,7 +183,8 @@ def test_verification_request_binds_actual_candidate_bytes():
     }
 
 
-@pytest.mark.parametrize("invalid", ["base", "head", "manifest", "regression", "baseline", "build", "coverage"])
+@pytest.mark.parametrize("invalid", ["base", "head", "manifest", "regression", "baseline", "build", "coverage",
+                                     "foreign-module", "conflicting-baseline"])
 def test_verification_requires_immutable_source_and_all_required_checks(tmp_path, invalid):
     value = {"alert_identity": ALERT.identity, "base_sha": PARENT, "proposal": proposal()}
     proof = proof_for(value)
@@ -195,11 +199,29 @@ def test_verification_requires_immutable_source_and_all_required_checks(tmp_path
         proof["manifestSha256"] = "a" * 64
     elif invalid == "coverage":
         proof["unverifiedChecks"] = []
+    elif invalid == "foreign-module":
+        proof["passedChecks"][1] = "preserved-behavior:domain:example.CounterExistingTest"
+    elif invalid == "conflicting-baseline":
+        proof["unverifiedChecks"].append("no-existing-behavior-tests:koin")
     else:
         del proof["passedChecks"][["regression", "baseline", "build"].index(invalid)]
     path.write_text(json.dumps(proof))
     with pytest.raises(ValueError):
         verified_candidate(value, runner.APP_REPOSITORY, path)
+
+
+def test_verified_no_baseline_is_disclosed_in_develop_pr(tmp_path, monkeypatch):
+    github = GitHub()
+    candidate = prepare(monkeypatch, github)
+    proof = proof_for(candidate)
+    proof["passedChecks"].remove("preserved-behavior:koin:CounterExistingTest")
+    proof["unverifiedChecks"].append("no-existing-behavior-tests:koin")
+    path = tmp_path / "proof.json"
+    path.write_text(json.dumps(proof))
+    runner.publish_candidate(ALERT, SETTINGS, candidate, path, RUN, github=github)
+    request = next(body for method, url, body in github.calls if method == "POST" and url.endswith("/pulls"))
+    assert request["base"] == "develop"
+    assert "- no-existing-behavior-tests:koin" in request["body"].split("## 미검증 범위", 1)[1]
 
 
 def test_retry_uses_encrypted_candidate_without_new_model_requests(monkeypatch, tmp_path):

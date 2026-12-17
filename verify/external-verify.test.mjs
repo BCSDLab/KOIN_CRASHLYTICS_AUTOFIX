@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import {
   assembleCandidate,
   inspectExternalSource,
-  junitEvidence,
+  junitResults,
   prepareExternalVerification,
   runExternalVerification,
 } from './external-verify.mjs';
@@ -39,6 +39,7 @@ function fixture(
     testSource = regression,
     baselineTestSource = preserved,
     baselineFiles = [],
+    links = [],
     build = fixtureBuild,
   } = {},
 ) {
@@ -69,11 +70,12 @@ function fixture(
       sourceFile,
       'package in.koreatech.koin; public class Divide { public static int half(int n) { return n == 0 ? 1 : n / 2; } }',
     ],
-    [preservedFile, baselineTestSource],
+    ...(baselineTestSource === null ? [] : [[preservedFile, baselineTestSource]]),
     ['gradlew', wrapper],
     ['build.gradle', build],
     ['settings.gradle', "rootProject.name = 'isolated-fixture'\ninclude('domain')\n"],
     ...baselineFiles,
+    ...links,
   ]);
   files.set('domain/build.gradle', fixtureBuild);
   const originalFiles = new Map(files);
@@ -81,7 +83,8 @@ function fixture(
     git(['read-tree', '--empty']);
     for (const [path, value] of files) {
       const oid = git(['hash-object', '-w', '--stdin'], value);
-      git(['update-index', '--add', '--cacheinfo', path === testFile ? mode : '100644', oid, path]);
+      const fileMode = path === testFile ? mode : links.some(([name]) => name === path) ? '120000' : '100644';
+      git(['update-index', '--add', '--cacheinfo', fileMode, oid, path]);
     }
     const tree = git(['write-tree']);
     return git(['commit-tree', tree, ...(parent ? ['-p', parent] : [])], 'fixture\n');
@@ -171,6 +174,18 @@ test('protects configuration and baseline tests', (t) => {
   }
 });
 
+test('documentation links are retained for manifest comparison but remain outside the patch', (t) => {
+  const links = [['AGENTS.md', 'CLAUDE.md'], ['.codex/skills/commit', '../../.agents/skills/commit']];
+  const { directory, request, files } = fixture(t, { links });
+  const input = assembleCandidate({ request, files }, directory);
+  assert.equal(inspectExternalSource(input, directory).base.get('AGENTS.md').mode, '120000');
+  const modified = fixture(t, { links, change: (entries) => entries.set('AGENTS.md', 'GEMINI.md') });
+  modified.input.manifest = modified.input.manifest.filter(({ path }) => path !== 'AGENTS.md');
+  assert.throws(() => inspectExternalSource(modified.input, modified.directory), /manifest does not match/);
+  const unsafe = fixture(t, { links: [['domain/build.gradle.kts', '../other.gradle.kts']] });
+  assert.throws(() => inspectExternalSource(unsafe.input, unsafe.directory), /Symlink/);
+});
+
 test('rejects symlink snapshots and snapshot assertions', (t) => {
   const linked = fixture(t, { mode: '120000' });
   assert.throws(() => inspectExternalSource(linked.input, linked.directory), /Symlink/);
@@ -193,13 +208,13 @@ test('rejects setup errors, skipped tests, absent assertions and report symlinks
   const file = join(directory, 'TEST.xml');
   for (const body of ['<error/>', '<skipped/>', '<failure type="java.lang.IllegalStateException"/>']) {
     writeFileSync(file, `<testsuite><testcase classname="a.Test" name="run">${body}</testcase></testsuite>`);
-    assert.throws(() => junitEvidence(directory, 'a.Test'));
+    assert.throws(() => junitResults(directory, new Set(['a.Test'])));
   }
   writeFileSync(file, '<testsuite/>');
-  assert.throws(() => junitEvidence(directory, 'a.Test'), /No executed/);
+  assert.throws(() => junitResults(directory, new Set(['a.Test'])), /No executed/);
   rmSync(file);
   symlinkSync('/etc/passwd', file);
-  assert.throws(() => junitEvidence(directory, 'a.Test'), /Symlink/);
+  assert.throws(() => junitResults(directory), /Symlink/);
 });
 
 test('rejects forbidden draft paths at independent handoff', (t) => {
@@ -233,8 +248,8 @@ test('rejects proof identity mismatch, missing checks and claimed excluded cover
     headSha: input.headSha,
     manifestSha256: manifestDigest(input.manifest),
     passedChecks: [
-      'base-fail-fixed-pass:in.koreatech.koin.RegressionTest',
-      'preserved-behavior:in.koreatech.koin.PreservedTest',
+      'base-fail-fixed-pass:domain:in.koreatech.koin.RegressionTest',
+      'preserved-behavior:domain:in.koreatech.koin.PreservedTest',
       'relevant-static-build',
     ],
     unverifiedChecks: ['original-apk-avd-replay', 'full-android-build'],
@@ -243,6 +258,13 @@ test('rejects proof identity mismatch, missing checks and claimed excluded cover
   for (const key of ['baseSha', 'headSha', 'manifestSha256'])
     assert.throws(() => validateExternalProof(input, { ...proof, [key]: '0'.repeat(proof[key].length) }), /mismatch/);
   assert.throws(() => validateExternalProof(input, { ...proof, passedChecks: ['relevant-static-build'] }), /Missing/);
+  const noBaseline = {
+    ...proof,
+    passedChecks: proof.passedChecks.filter((check) => !check.startsWith('preserved-behavior:')),
+    unverifiedChecks: [...proof.unverifiedChecks, 'no-existing-behavior-tests:domain'],
+  };
+  assert.equal(validateExternalProof(input, noBaseline), noBaseline);
+  assert.throws(() => validateExternalProof(input, { ...noBaseline, unverifiedChecks: proof.unverifiedChecks }), /Missing/);
   assert.throws(() => validateExternalProof(input, { ...proof, unverifiedChecks: [] }), /unverified/);
 });
 
@@ -250,7 +272,34 @@ test(
   'real Android domain base assertion fails, fixed assertion passes, existing behavior remains',
   { skip: !process.env.KOIN_VERIFY_FIXTURE_IMAGE },
   (t) => {
-    const { directory, files, request } = fixture(t);
+    const { directory, files, request } = fixture(t, {
+      baselineTestSource: null,
+      baselineFiles: [
+        ['domain/src/testDebug/java/in/koreatech/koin/ArithmeticCases.java',
+          preserved.replace('public class PreservedTest', 'class PreservedTest')],
+        ['domain/src/testDebug/java/DefaultCases.java',
+          'import org.junit.jupiter.api.Test; class UnqualifiedBaseline { @Test void runs() {} }'],
+        ['gradle.properties', 'org.gradle.configuration-cache=true\n'],
+      ],
+      links: [['AGENTS.md', 'CLAUDE.md'], ['.claude/skills/commit', '../../.agents/skills/commit']],
+      build: `${fixtureBuild}
+project(':domain') {
+  plugins.withId('java') {
+    sourceSets.test.java.srcDir('src/testDebug/java')
+    afterEvaluate {
+      tasks.named('test') {
+        reports.junitXml.outputLocation.set(layout.buildDirectory.dir('android-style/test-results'))
+        doFirst {
+          if (rootProject.file('AGENTS.md').exists() || java.nio.file.Files.isSymbolicLink(rootProject.file('AGENTS.md').toPath())) {
+            throw new GradleException('Documentation link reached executable snapshot')
+          }
+        }
+      }
+    }
+  }
+}
+`,
+    });
     const input = assembleCandidate({ files, request }, directory);
     const cache = join(directory, 'cache');
     mkdirSync(cache);
@@ -258,13 +307,70 @@ test(
     prepareExternalVerification(input, options);
     const result = runExternalVerification(input, options);
     assert.equal(result.state, 'passed', JSON.stringify(result));
-    assert.ok(result.passedChecks.includes('base-fail-fixed-pass:in.koreatech.koin.RegressionTest'));
-    assert.ok(result.passedChecks.includes('preserved-behavior:in.koreatech.koin.PreservedTest'));
+    assert.ok(result.passedChecks.includes('base-fail-fixed-pass:domain:in.koreatech.koin.RegressionTest'));
+    assert.ok(result.passedChecks.includes('preserved-behavior:domain:in.koreatech.koin.PreservedTest'), JSON.stringify(result));
+    assert.ok(result.passedChecks.includes('preserved-behavior:domain:UnqualifiedBaseline'));
     const marker = join(cache, 'koin-verifier-cache.json');
     const proof = JSON.parse(readFileSync(marker));
     proof.baseSha = '0'.repeat(40);
     writeFileSync(marker, JSON.stringify(proof));
     assert.match(runExternalVerification(input, options).reason, /proof mismatch/);
+  },
+);
+
+for (const helpers of [false, true]) test(
+  `real Gradle accepts no baseline ${helpers ? 'with a compiled helper' : 'without test sources'} and checks grouped regressions`,
+  { skip: !process.env.KOIN_VERIFY_FIXTURE_IMAGE },
+  (t) => {
+    const secondPath = 'domain/src/test/java/in/koreatech/koin/SecondTest.java';
+    const { directory, files, request } = fixture(t, {
+      baselineTestSource: null,
+      baselineFiles: helpers ? [['domain/src/test/java/in/koreatech/koin/TestSupport.java',
+        'package in.koreatech.koin; final class TestSupport {}']] : [],
+      change: (entries) => entries.set(secondPath, regression.replace('RegressionTest', 'SecondTest')),
+    });
+    request.regression_tests.push({ path: secondPath, className: 'in.koreatech.koin.SecondTest' });
+    const input = assembleCandidate({ files, request }, directory);
+    const cache = join(directory, 'cache');
+    mkdirSync(cache);
+    const options = { repository: directory, image: process.env.KOIN_VERIFY_FIXTURE_IMAGE, cache };
+    prepareExternalVerification(input, options);
+    const proof = runExternalVerification(input, options);
+    assert.equal(proof.state, 'passed', JSON.stringify(proof));
+    assert.deepEqual(proof.passedChecks, [
+      'base-fail-fixed-pass:domain:in.koreatech.koin.RegressionTest',
+      'base-fail-fixed-pass:domain:in.koreatech.koin.SecondTest',
+      'relevant-static-build',
+    ]);
+    assert.ok(proof.unverifiedChecks.includes('no-existing-behavior-tests:domain'));
+  },
+);
+
+for (const [mode, taskConfig] of [
+  ['skipped', 'onlyIf { !filter.commandLineIncludePatterns.empty }'],
+  ['predicate-filtered', "exclude { it.name == 'PreservedTest.class' }"],
+]) test(
+  `real Gradle does not mistake a ${mode} baseline for an empty baseline`,
+  { skip: !process.env.KOIN_VERIFY_FIXTURE_IMAGE },
+  (t) => {
+    const { directory, input } = fixture(t, {
+      baselineFiles: [['domain/src/test/java/in/koreatech/koin/TestSupport.java',
+        'package in.koreatech.koin; final class TestSupport {}']],
+      build: `${fixtureBuild}\nproject(':domain') {
+        plugins.withId('java') {
+          tasks.named('test') { ${taskConfig} }
+        }
+      }\n`,
+    });
+    const cache = join(directory, 'cache');
+    mkdirSync(cache);
+    const options = { repository: directory, image: process.env.KOIN_VERIFY_FIXTURE_IMAGE, cache };
+    prepareExternalVerification(input, options);
+    const proof = runExternalVerification(input, options);
+    assert.equal(proof.state, 'unverified', JSON.stringify(proof));
+    assert.match(proof.reason, /Baseline test availability could not be verified: domain/);
+    assert.ok(proof.passedChecks.includes('base-fail-fixed-pass:domain:in.koreatech.koin.RegressionTest'));
+    assert.ok(!proof.unverifiedChecks.includes('no-existing-behavior-tests:domain'));
   },
 );
 
@@ -363,7 +469,7 @@ test(
       const result = runExternalVerification(input, options);
       assert.equal(result.state, breaksPreservedBehavior ? 'failed' : 'passed', JSON.stringify(result));
       if (breaksPreservedBehavior) assert.match(result.reason, /breaks existing behavior/);
-      else assert.ok(result.passedChecks.includes('preserved-behavior:in.koreatech.koin.PreservedTest'));
+      else assert.ok(result.passedChecks.includes('preserved-behavior:domain:in.koreatech.koin.PreservedTest'));
     }
   },
 );

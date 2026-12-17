@@ -8,14 +8,17 @@ import os
 import re
 from pathlib import Path
 
-from .analysis import AnalysisError, validate_proposal
+from .analysis import AnalysisError, patch_module, validate_proposal
 from .config import APP_REPOSITORY
 from .handoff import unseal
 from .models import Alert
 
 _SHA = re.compile(r"[0-9a-f]{40}")
-_CLASS = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", re.ASCII)
+_IDENTIFIER = r"[A-Za-z_$][\w$]*"
+_CLASS = re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})+", re.ASCII)
+_BASELINE_CLASS = re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})*", re.ASCII)
 _EXCLUSIONS = {"original-apk-avd-replay", "full-android-build"}
+_NO_BASELINE = "no-existing-behavior-tests:"
 
 
 def manifest_digest(manifest):
@@ -37,6 +40,7 @@ def verification_request(candidate: dict, repository: str) -> dict:
     manifest = [{"path": path, "sha256": hashlib.sha256(contents[path].encode()).hexdigest()}
                 for path in sorted(contents)]
     tests = []
+    classes = set()
     for test in proposal["regression_tests"]:
         text = contents[test["path"]]
         package = re.search(r"^\s*package\s+([\w`]+(?:\s*\.\s*[\w`]+)*)", text, re.MULTILINE)
@@ -45,6 +49,10 @@ def verification_request(candidate: dict, repository: str) -> dict:
         class_name = prefix + name[1] if name else ""
         if not _CLASS.fullmatch(class_name):
             raise ValueError("Missing qualified regression class")
+        key = (patch_module(test["path"]), class_name)
+        if key in classes:
+            raise ValueError("Duplicate regression class within one module")
+        classes.add(key)
         tests.append({"path": test["path"], "className": class_name})
     return {"source": "crashlytics", "repository": repository, "baseSha": candidate["base_sha"],
             "manifest": manifest, "regression_tests": tests}
@@ -72,11 +80,17 @@ def verified_candidate(candidate: dict, repository: str, path: str | Path) -> di
             raise ValueError("Malformed independent verifier checks")
     passed = set(proof["passedChecks"])
     unverified = set(proof["unverifiedChecks"])
-    regressions = {test["className"] for test in request["regression_tests"]}
+    modules = {patch_module(item["path"]) for item in request["manifest"]}
+    regressions = {patch_module(test["path"]) + ":" + test["className"]
+                   for test in request["regression_tests"]}
     required = {"relevant-static-build", *("base-fail-fixed-pass:" + name for name in regressions)}
-    preserved = {match[1] for check in passed if (match := re.fullmatch(r"preserved-behavior:(.+)", check))}
-    if (not required.issubset(passed) or not preserved
-            or any(name in regressions or not _CLASS.fullmatch(name) for name in preserved)
+    preserved = {check.removeprefix("preserved-behavior:") for check in passed
+                 if check.startswith("preserved-behavior:")}
+    preserved_modules = {name.partition(":")[0] for name in preserved}
+    no_baseline = {check.removeprefix(_NO_BASELINE) for check in unverified if check.startswith(_NO_BASELINE)}
+    if (not required.issubset(passed) or preserved_modules | no_baseline != modules
+            or preserved_modules & no_baseline
+            or any(name in regressions or not _BASELINE_CLASS.fullmatch(name.partition(":")[2]) for name in preserved)
             or passed != required | {"preserved-behavior:" + name for name in preserved}
             or not _EXCLUSIONS.issubset(unverified) or passed & unverified
             or "independent-verifier" in unverified):

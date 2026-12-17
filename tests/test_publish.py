@@ -108,7 +108,7 @@ def publish_fixture(github, alert):
     manifest = [{'path': item['path'], 'sha256': hashlib.sha256(item['content'].encode()).hexdigest()}
                 for item in value['files']]
     proof = {'state': 'passed', 'baseSha': PARENT, 'manifestSha256': manifest_digest(manifest),
-             'passedChecks': ['base-fail-fixed-pass:example.CounterTest', 'relevant-static-build'],
+             'passedChecks': ['base-fail-fixed-pass:koin:example.CounterTest', 'relevant-static-build'],
              'unverifiedChecks': ['full-android-build']}
     return publish(github, alert, value, PARENT, proof, RUN, crashlytics_url=CRASH)
 
