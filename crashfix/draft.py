@@ -1,12 +1,9 @@
-"""Candidate-only writes through the pinned shared file executor."""
+"""Apply bounded edits only to candidate text, never to the production snapshot."""
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
-import subprocess
-import tempfile
 from pathlib import Path
 
 from .source import MAX_FILE_BYTES, MAX_READ_LINES, SourceError, _parts
@@ -14,19 +11,8 @@ from .source import MAX_FILE_BYTES, MAX_READ_LINES, SourceError, _parts
 _MAX_FILES = 16
 _MAX_CONTENT_BYTES = 200_000
 _MAX_EDIT_MATCH_BYTES = 256_000
-_MAX_REQUEST_BYTES = 3_000_000
-_MAX_RESPONSE_BYTES = 1_024
-_TIMEOUT_SECONDS = 5
-_EXECUTOR_PATH = Path(__file__).resolve().parents[1] / 'verify' / 'patch-tool.mjs'
-_SHARED_MODULE = Path('packages/autofix/src/executor-model.mjs')
 _PATH_PATTERN = re.compile(r'[A-Za-z0-9_./$()-]+')
 _TOOL_FIELDS = {'Edit': {'path', 'oldText', 'newText'}, 'Write': {'path', 'content'}}
-_EXECUTOR_ERRORS = {
-    'match': 'Edit old text must occur exactly once',
-    'size': 'Source edit exceeds text limit',
-    'unavailable': 'Shared file executor is unavailable',
-    'rejected': 'Shared file executor rejected the write',
-}
 
 
 class DraftError(ValueError):
@@ -97,48 +83,6 @@ def _read_bytes(root: Path, parts: tuple[str, ...], limit: int, *, missing_ok: b
             os.close(descriptor)
 
 
-def _harness_checkout() -> Path:
-    path = Path(os.environ.get('CRASHLYTICS_HARNESS_PATH', ''))
-    if not path.is_absolute():
-        raise DraftError('CRASHLYTICS_HARNESS_PATH must be an absolute pinned checkout path')
-    try:
-        root = path.resolve(strict=True)
-        module = root / _SHARED_MODULE
-        if module.resolve(strict=True) == module and module.is_file():
-            return root
-    except (OSError, RuntimeError):
-        pass
-    raise DraftError('Pinned shared file executor was not found')
-
-
-def _execute(root: Path, path: str, name: str, args: dict) -> None:
-    request = json.dumps({'path': path, 'name': name, 'args': args}, ensure_ascii=False,
-                         separators=(',', ':')).encode('utf-8')
-    if len(request) > _MAX_REQUEST_BYTES:
-        raise DraftError('Shared file executor request exceeds byte limit')
-    harness = _harness_checkout()
-    try:
-        result = subprocess.run(
-            ['node', str(_EXECUTOR_PATH), str(harness)], input=request, cwd=root,
-            env={'PATH': os.environ.get('PATH', os.defpath)}, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=_TIMEOUT_SECONDS, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise DraftError('Shared file executor did not finish') from exc
-    if result.returncode or len(result.stdout) > _MAX_RESPONSE_BYTES:
-        raise DraftError('Invalid shared file executor response')
-    try:
-        response = json.loads(result.stdout)
-    except (ValueError, RecursionError) as exc:
-        raise DraftError('Invalid shared file executor response') from exc
-    if isinstance(response, dict):
-        if set(response) == {'ok'} and response['ok'] is True:
-            return
-        if set(response) == {'error'} and isinstance(response['error'], str):
-            raise DraftError(_EXECUTOR_ERRORS.get(response['error'], 'Invalid shared file executor response'))
-    raise DraftError('Invalid shared file executor response')
-
-
 class DraftWorkspace:
     """Keep accepted candidate text separate from the immutable production snapshot."""
 
@@ -175,32 +119,26 @@ class DraftWorkspace:
         if original is None and not _is_test(path):
             raise DraftError('Production edits must target existing source')
         current = self._edits.get(path)
-        before = original if current is None else current.encode('utf-8')
-        if name == 'Edit' and before is None:
-            raise DraftError('Edit requires an existing source or draft test')
-        # Node reads UTF-8 permissively; reject invalid bytes before it could replace them.
-        if before is not None and current is None:
-            _text(before, MAX_FILE_BYTES)
-
-        # 실패한 쓰기가 이전 후보나 운영 스냅샷을 바꾸지 않도록 대상 파일만 별도로 준비한다.
-        try:
-            with tempfile.TemporaryDirectory(prefix='crashlytics-draft-') as directory:
-                root = Path(directory)
-                if before is not None:
-                    target = root.joinpath(*parts)
-                    target.parent.mkdir(parents=True)
-                    target.write_bytes(before)
-                _execute(root, path, name, args)
-                after = _read_bytes(root, parts, _MAX_CONTENT_BYTES)
-        except OSError as exc:
-            raise DraftError('Could not prepare draft file') from exc
-
-        content = _text(after, _MAX_CONTENT_BYTES)
+        if name == 'Edit' and current is None and original is not None and len(original) > _MAX_EDIT_MATCH_BYTES:
+            raise DraftError('Edit requires bounded regular source')
+        base = None if original is None else _text(original, MAX_FILE_BYTES)
+        before = base if current is None else current
+        if name == 'Edit':
+            if before is None:
+                raise DraftError('Edit requires an existing source or draft test')
+            old = args['oldText']
+            at = before.find(old)
+            if at < 0 or before.find(old, at + len(old)) >= 0:
+                raise DraftError('Edit old text must occur exactly once')
+            content = before[:at] + args['newText'] + before[at + len(old):]
+            _validate_text(content, _MAX_CONTENT_BYTES)
+        else:
+            content = args['content']
         if not content.strip():
             raise DraftError('Empty draft content is not allowed')
-        if after == before:
+        if content == before:
             return f'No change to {path}'
-        if after == original:
+        if content == base:
             del self._edits[path]
             return f'Reverted {path}'
         if current is None and len(self._edits) >= _MAX_FILES:

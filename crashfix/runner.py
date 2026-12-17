@@ -18,7 +18,6 @@ from .models import Alert
 from .publish import publish
 from .source import RepositorySources
 from .handoff import seal, unseal, validate_evidence
-from .harness import Worker
 from .verification import verified_candidate
 
 
@@ -109,20 +108,17 @@ def prepare_candidate(alert: Alert, settings, *, github=None, logging_session=No
         return {"alert_identity": alert.identity, "base_sha": production_sha, "proposal": proposal}
 
 
-def publish_candidate(alert, settings, candidate, proof_path, run_url, *, worker, github=None):
+def publish_candidate(alert, settings, candidate, proof_path, run_url, *, github=None):
     if alert.app_id != settings.app_id or candidate.get("alert_identity") != alert.identity:
         raise ValueError("Candidate belongs to another alert")
     proof = verified_candidate(candidate, APP_REPOSITORY, proof_path)
-    worker.verification(proof)
     github = github or app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
     crashlytics_url = (
         f"https://console.firebase.google.com/project/{settings.project_id}/crashlytics/"
         f"app/android:{BUNDLE_ID}/issues/{alert.issue_id}"
     )
-    result = publish(github, alert, candidate["proposal"], candidate["base_sha"], proof, run_url,
-                     crashlytics_url=crashlytics_url)
-    worker.publication(result)
-    return result
+    return publish(github, alert, candidate["proposal"], candidate["base_sha"], proof, run_url,
+                   crashlytics_url=crashlytics_url)
 
 
 def main() -> int:
@@ -145,31 +141,19 @@ def main() -> int:
         if os.environ.get("GITHUB_RUN_ID") else ""
     )
     alert = Alert.from_input(args.alert)
-    worker = Worker(alert, settings)
     if args.evidence_out:
-        try:
-            if args.evidence_out.exists():
-                bundle = validate_evidence(unseal(args.evidence_out, purpose="evidence"), alert)
-            else:
-                bundle = collect(alert, settings)
-                seal(bundle, args.evidence_out, purpose="evidence")
-            worker.record_evidence(bundle, args.evidence_out)
-        except Exception:
-            worker.request("POST", "failure", {"code": "evidence-failed"})
-            raise
-        print("Collected one occurrence for independent jobs")
+        if args.evidence_out.exists():
+            validate_evidence(unseal(args.evidence_out, purpose="evidence"), alert)
+        else:
+            seal(collect(alert, settings), args.evidence_out, purpose="evidence")
         return 0
     if args.candidate_out:
-        try:
-            evidence = unseal(args.evidence_in, purpose="evidence")
-            candidate = prepare_candidate(alert, settings, evidence=evidence)
-            seal(candidate, args.candidate_out, purpose="candidate")
-        except Exception:
-            worker.request("POST", "failure", {"code": "analysis-failed"})
-            raise
+        evidence = unseal(args.evidence_in, purpose="evidence")
+        candidate = prepare_candidate(alert, settings, evidence=evidence)
+        seal(candidate, args.candidate_out, purpose="candidate")
         return 0
     candidate = unseal(args.candidate_in, purpose="candidate")
-    result = publish_candidate(alert, settings, candidate, args.proof_in, run_url, worker=worker)
+    result = publish_candidate(alert, settings, candidate, args.proof_in, run_url)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

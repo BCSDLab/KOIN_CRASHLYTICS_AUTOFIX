@@ -10,7 +10,6 @@ from .prompts import ANALYSIS_INSTRUCTIONS
 from .source import model_event
 from .tokenizer import analysis_encoding
 
-# Same error-job limits as United's Worker; this GPT route measures Responses usage.
 MAX_ROUNDS = 6
 MAX_TOOLS = 60
 MAX_INPUT_TOKENS = 50_000

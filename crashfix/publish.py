@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 from .analysis import _is_test, validate_path, validate_proposal
 from .github import is_bot_commit
-from .harness import manifest_digest
+from .verification import manifest_digest
 
 ANALYSIS_START = '<!-- Crashfix-Cause-Analysis:start -->'
 ANALYSIS_END = '<!-- Crashfix-Cause-Analysis:end -->'

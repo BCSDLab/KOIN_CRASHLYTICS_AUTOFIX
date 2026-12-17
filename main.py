@@ -6,15 +6,15 @@ import os
 from firebase_functions import alerts_fn, options
 from firebase_functions.params import SecretParam
 
-from crashfix.config import load_environment, load_settings
-from crashfix.forwarding import forward_alert
+from crashfix.config import AUTOMATION_REPOSITORY, load_environment, load_settings
+from crashfix.github import app_client
 from crashfix.models import Alert
 
 load_environment()
 options.set_global_options(region="us-east1", max_instances=1, timeout_sec=60,
                            service_account=os.environ.get("AUTOMATION_SERVICE_ACCOUNT"))
-_FORWARD_SECRET = SecretParam("CRASHLYTICS_FORWARD_SECRET")
-_TRIGGER = {"secrets": [_FORWARD_SECRET], "app_id": os.environ.get("CRASHLYTICS_APP_ID"), "retry": True}
+_GITHUB_KEY = SecretParam("CRASHLYTICS_GITHUB_APP_PRIVATE_KEY")
+_TRIGGER = {"secrets": [_GITHUB_KEY], "app_id": os.environ.get("CRASHLYTICS_APP_ID"), "retry": True}
 
 
 def dispatch_alert(event, kind: str) -> None:
@@ -30,8 +30,12 @@ def dispatch_alert(event, kind: str) -> None:
         "alert_id": event.id, "received_at": received, "title": issue.title,
         "subtitle": issue.subtitle, "kind": kind,
     })
-    forward_alert(alert)
-    print(f"Forwarded Crashlytics issue {alert.issue_id} to the shared harness")
+    github = app_client(settings, AUTOMATION_REPOSITORY, {"actions": "write"})
+    github.rest(
+        "POST", f"/repos/{AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml/dispatches",
+        {"ref": "main", "inputs": {"alert": alert.to_json()}},
+    )
+    print(f"Dispatched Crashlytics issue {alert.issue_id} to GitHub Actions")
 
 
 @alerts_fn.on_alert_published(alert_type=alerts_fn.AlertType.CRASHLYTICS_NEW_FATAL_ISSUE, **_TRIGGER)

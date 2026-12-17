@@ -253,7 +253,17 @@ gradle.rootProject { root ->
   }
 }
 `;
-function docker(image, source, cache, output, control, tasks, { prepare = false, selectors = [] } = {}) {
+function sdkMount(sdk) {
+  return sdk
+    ? [
+        '--mount', `type=bind,src=${sdk},dst=/opt/koin-sdk,readonly`,
+        '--env=ANDROID_HOME=/opt/koin-sdk',
+        '--env=ANDROID_SDK_ROOT=/opt/koin-sdk',
+      ]
+    : [];
+}
+
+function docker(image, source, cache, output, control, tasks, { prepare = false, selectors = [], sdk } = {}) {
   const name = `koin-verify-${randomUUID()}`;
   const nonce = randomUUID();
   const script = `set -eu
@@ -307,6 +317,7 @@ exit "$status"`
     '--env=HOME=/work/home',
     '--env=GRADLE_USER_HOME=/work/gradle',
     '--env=CI=true',
+    ...sdkMount(sdk),
     '--entrypoint=/bin/sh',
     image,
     '-ec',
@@ -343,7 +354,7 @@ exit "$status"`
     command('docker', ['rm', '--force', name]);
   }
 }
-function toolchain(image, profile) {
+function toolchain(image, profile, sdk) {
   const result = command('docker', [
     'run',
     '--rm',
@@ -353,6 +364,7 @@ function toolchain(image, profile) {
     '--security-opt=no-new-privileges',
     '--read-only',
     '--user=1000:1000',
+    ...sdkMount(sdk),
     '--entrypoint=/bin/sh',
     image,
     '-ec',
@@ -379,10 +391,12 @@ export function runExternalVerification(input, options = {}) {
     if (!/^[a-zA-Z0-9./_-]+@sha256:[a-f0-9]{64}$/.test(image ?? ''))
       throw new Error('Approved immutable verifier image is not configured');
     const cache = realDirectory(options.cache ?? process.env.KOIN_VERIFY_CACHE_DIR);
+    const sdkDir = options.sdk ?? process.env.KOIN_VERIFY_SDK_DIR;
+    const sdk = sdkDir ? realDirectory(sdkDir) : null;
     toolchain(image, {
       ...inspected.profile,
       sdk: inspected.tests.some((test) => verificationTasks(test.path).requiresSdk) ? inspected.profile.sdk : null,
-    });
+    }, sdk);
     temporary = mkdtempSync(join(tmpdir(), 'koin-independent-'));
     const control = join(temporary, 'control');
     mkdirSync(control);
@@ -407,7 +421,8 @@ export function runExternalVerification(input, options = {}) {
     if (
       cacheProof.repository !== input.repository ||
       cacheProof.baseSha !== input.baseSha ||
-      cacheProof.image !== image
+      cacheProof.image !== image ||
+      cacheProof.sdk !== sdk
     )
       throw new Error('Prepared cache source/image proof mismatch');
     for (let index = 0; index < inspected.tests.length; index++) {
@@ -421,7 +436,7 @@ export function runExternalVerification(input, options = {}) {
         const output = join(temporary, `${phase}-${index}`);
         mkdirSync(output);
         chmodSync(output, 0o777);
-        const status = docker(image, source, cache, output, control, [task], { selectors: [test.className] });
+        const status = docker(image, source, cache, output, control, [task], { sdk, selectors: [test.className] });
         const evidence = junitEvidence(output, test.className);
         results.push({ status, ...evidence });
       }
@@ -472,6 +487,7 @@ export function runExternalVerification(input, options = {}) {
         mkdirSync(output);
         chmodSync(output, 0o777);
         const status = docker(image, source, cache, output, control, [task], {
+          sdk,
           selectors: group.map((test) => test.className),
         });
         results.push({ status, evidence: group.map((test) => junitEvidence(output, test.className)) });
@@ -495,7 +511,7 @@ export function runExternalVerification(input, options = {}) {
     const buildOutput = join(temporary, 'build');
     mkdirSync(buildOutput);
     chmodSync(buildOutput, 0o777);
-    if (docker(image, headDir, cache, buildOutput, control, buildTasks) !== 0)
+    if (docker(image, headDir, cache, buildOutput, control, buildTasks, { sdk }) !== 0)
       throw new Error('Offline relevant static build unavailable or failed');
     proof.passedChecks.push('relevant-static-build');
     proof.state = 'passed';
@@ -517,10 +533,12 @@ export function prepareExternalVerification(input, options = {}) {
     throw new Error('Approved immutable verifier image is not configured');
   const cache = realDirectory(options.cache ?? process.env.KOIN_VERIFY_CACHE_DIR);
   if (readdirSync(cache).length) throw new Error('Preparation requires an empty dedicated cache');
+  const sdkDir = options.sdk ?? process.env.KOIN_VERIFY_SDK_DIR;
+  const sdk = sdkDir ? realDirectory(sdkDir) : null;
   toolchain(image, {
     ...profile,
     sdk: tests.some((test) => verificationTasks(test.path).requiresSdk) ? profile.sdk : null,
-  });
+  }, sdk);
   const temporary = mkdtempSync(join(tmpdir(), 'koin-prepare-'));
   try {
     const source = join(temporary, 'base');
@@ -539,9 +557,9 @@ export function prepareExternalVerification(input, options = {}) {
     chmodSync(cache, 0o777);
     const tasks = [...new Set(tests.flatMap((test) => verificationTasks(test.path).prepare))];
     tasks.push('koinPrepareDependencies');
-    if (docker(image, source, cache, output, control, tasks, { prepare: true }) !== 0)
+    if (docker(image, source, cache, output, control, tasks, { prepare: true, sdk }) !== 0)
       throw new Error('Dependency preparation failed');
-    const proof = { repository: input.repository, baseSha: input.baseSha, image };
+    const proof = { repository: input.repository, baseSha: input.baseSha, image, sdk };
     writeFileSync(join(cache, 'koin-verifier-cache.json'), JSON.stringify(proof));
     return proof;
   } finally {

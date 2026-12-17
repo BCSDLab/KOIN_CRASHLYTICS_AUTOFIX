@@ -1,4 +1,4 @@
-name: Deploy Crashlytics Alert Forwarding
+name: Deploy Crashlytics Alert Handlers
 
 on:
   workflow_dispatch:
@@ -40,7 +40,6 @@ jobs:
       - name: Require the BCSD production target and prepare runtime configuration
         env:
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
-          AUTOFIX_HARNESS_ORIGIN: ${{ vars.AUTOFIX_HARNESS_ORIGIN }}
         run: |
           venv/bin/python - <<'PY'
           from crashfix.config import APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID, load_settings
@@ -56,22 +55,20 @@ jobs:
           credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
           project_id: ${{ env.GOOGLE_CLOUD_PROJECT }}
       - uses: google-github-actions/setup-gcloud@v3
-      - name: Verify Logging, GitHub and forwarding access without analysis
+      - name: Verify Logging and standalone workflow access without dispatch
         env:
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
-          AUTOFIX_HARNESS_ORIGIN: ${{ vars.AUTOFIX_HARNESS_ORIGIN }}
-          CRASHLYTICS_FORWARD_SECRET: ${{ secrets.CRASHLYTICS_FORWARD_SECRET }}
         run: venv/bin/python -m crashfix.deployment preflight
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Synchronize the dedicated shared-harness forwarding credential
+      - name: Synchronize the GitHub App dispatch credential
         env:
-          CRASHLYTICS_FORWARD_SECRET: ${{ secrets.CRASHLYTICS_FORWARD_SECRET }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
         run: |
-          printf '%s' "$CRASHLYTICS_FORWARD_SECRET" | npx --yes firebase-tools@15.35.0 \
-            functions:secrets:set CRASHLYTICS_FORWARD_SECRET --project "$GOOGLE_CLOUD_PROJECT" --non-interactive
+          printf '%s' "$CRASHLYTICS_GITHUB_APP_PRIVATE_KEY" | npx --yes firebase-tools@15.35.0 \
+            functions:secrets:set CRASHLYTICS_GITHUB_APP_PRIVATE_KEY --project "$GOOGLE_CLOUD_PROJECT" --non-interactive
       - name: Deploy only the five Crashlytics alert handlers
         run: |
           targets=()
@@ -91,8 +88,7 @@ jobs:
                 uri: .serviceConfig.uri,
                 environment: (.serviceConfig.environmentVariables | {
                   CRASHLYTICS_PROJECT_ID, CRASHLYTICS_APP_ID,
-                  AUTOFIX_GITHUB_REPOSITORY, CRASHLYTICS_AUTOMATION_REPOSITORY, CRASHLYTICS_BUNDLE_ID,
-                  AUTOFIX_HARNESS_ORIGIN
+                  AUTOFIX_GITHUB_REPOSITORY, CRASHLYTICS_AUTOMATION_REPOSITORY, CRASHLYTICS_BUNDLE_ID
                 }),
                 secret_names: [.serviceConfig.secretEnvironmentVariables[]?.key],
                 event_type: .eventTrigger.eventType,

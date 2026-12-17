@@ -19,7 +19,6 @@ AUTOMATION_SERVICE_ACCOUNT=automation@kongjak-autofix-stage-a7c921.iam.gservicea
 CRASHLYTICS_AUTOFIX_BOT_LOGIN=bcsd-b-bot[bot]
 CRASHLYTICS_GITHUB_APP_ID=123
 CRASHLYTICS_GITHUB_INSTALLATION_ID=456
-AUTOFIX_HARNESS_ORIGIN=https://bcsd-error-automation.bcsdlab.workers.dev
 """
 
 
@@ -120,7 +119,6 @@ def test_trusted_profile_precedes_direct_targets_and_keeps_whitelist(tmp_path):
 PUBLICATION = """
 import json, os
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 from crashfix import runner, avd
 from crashfix.config import load_settings
@@ -144,9 +142,8 @@ def publication(github, alert, proposal, base_sha, proof, run_url, *, crashlytic
     links["publication"] = crashlytics_url
     return {"repository": github.repository, "base_sha": base_sha}
 candidate = {"alert_identity": alert.identity, "base_sha": bundle["production_sha"], "proposal": {}}
-worker = SimpleNamespace(verification=lambda proof: None, publication=lambda result: None)
 with patch.multiple(runner, app_client=client, verified_candidate=lambda *args: {}, publish=publication):
-    links["publication_result"] = runner.publish_candidate(alert, settings, candidate, Path("proof.json"), run_url, worker=worker)
+    links["publication_result"] = runner.publish_candidate(alert, settings, candidate, Path("proof.json"), run_url)
 def notification(*args):
     links["notification"] = args[-1]
     return {"status": "not_configured"}
@@ -172,7 +169,7 @@ def test_profile_drives_publication_and_standalone_notification_links(tmp_path, 
 
 
 @pytest.mark.parametrize("targets", [None, STAGE], ids=["production-defaults", "trusted-stage"])
-def test_native_forwarding_preserves_configured_app_scope(tmp_path, targets):
+def test_native_dispatch_uses_configured_automation_repository(tmp_path, targets):
     result = isolated("""
         import contextlib, io, json
         from types import SimpleNamespace
@@ -184,14 +181,20 @@ def test_native_forwarding_preserves_configured_app_scope(tmp_path, targets):
         event = SimpleNamespace(app_id=settings.app_id, id="delivery", time="2026-12-02T00:00:00Z",
             data=SimpleNamespace(payload=SimpleNamespace(issue=SimpleNamespace(
                 id="native-issue", app_version="1.0.5", title="Crash", subtitle=""))))
-        with patch.object(main, "forward_alert", side_effect=calls.append), contextlib.redirect_stdout(io.StringIO()):
+        def client(settings, repository, permissions):
+            return SimpleNamespace(rest=lambda method, path, payload: calls.append([repository, method, path, payload]))
+        with patch.object(main, "app_client", side_effect=client), contextlib.redirect_stdout(io.StringIO()):
             main.dispatch_alert(event, "nonfatal")
-        print(json.dumps([json.loads(alert.to_json()) for alert in calls]))
+        print(json.dumps(calls))
         """, tmp_path, targets)
     assert result.returncode == 0, result.stderr
     calls = json.loads(result.stdout)
     assert len(calls) == 1
-    assert calls[0]["issue_id"] == "native-issue"
-    assert calls[0]["app_id"] == "1:121690764257:android:97e8f137f03bd16ee118a0"
-    assert calls[0]["kind"] == "nonfatal" and calls[0]["alert_id"] == "delivery"
+    repository = (targets or DEFAULTS)[1]
+    selected, method, path, payload = calls[0]
+    assert (selected, method, path) == (repository, "POST", f"/repos/{repository}/actions/workflows/autofix.yml/dispatches")
+    alert = json.loads(payload["inputs"]["alert"])
+    assert alert["issue_id"] == "native-issue"
+    assert alert["app_id"] == "1:121690764257:android:97e8f137f03bd16ee118a0"
+    assert alert["kind"] == "nonfatal" and alert["alert_id"] == "delivery"
 

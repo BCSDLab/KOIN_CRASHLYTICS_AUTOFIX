@@ -11,12 +11,17 @@ from pathlib import Path
 from .analysis import AnalysisError, validate_proposal
 from .config import APP_REPOSITORY
 from .handoff import unseal
-from .harness import manifest_digest
 from .models import Alert
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _CLASS = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", re.ASCII)
 _EXCLUSIONS = {"original-apk-avd-replay", "full-android-build"}
+
+
+def manifest_digest(manifest):
+    canonical = json.dumps(sorted(manifest, key=lambda item: item["path"]),
+                           separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def verification_request(candidate: dict, repository: str) -> dict:

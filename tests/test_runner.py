@@ -1,13 +1,13 @@
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from crashfix import handoff, runner
-from crashfix.harness import manifest_digest
-from crashfix.verification import verification_request
 from crashfix.github import GitHubError
 from crashfix.models import Alert
+from crashfix.verification import manifest_digest, verification_request, verified_candidate
 from test_publish import GitHub as PublicationGitHub, PARENT, RUN, SOURCE, TEST, proposal
 from test_analysis import call, tool_results, usage
 
@@ -93,17 +93,6 @@ class Model:
         return Response({"status": "completed", "usage": usage(), "output": output})
 
 
-class Worker:
-    def __init__(self):
-        self.events = []
-
-    def verification(self, proof):
-        self.events.append(("verification", proof))
-
-    def publication(self, result):
-        self.events.append(("publication", result))
-
-
 def prepare(monkeypatch, github, model=None, logging=None, evidence=None):
     monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "isolated-key")
     return runner.prepare_candidate(ALERT, SETTINGS, github=github, model_session=model or Model(),
@@ -136,20 +125,10 @@ def test_logging_to_draft_and_verified_develop_pr(monkeypatch, tmp_path):
     assert evidence["event"]["_source_revisions"]["release_mapping_confirmed"] is False
     assert "private-user" not in json.dumps(evidence) and "private-token" not in json.dumps(evidence)
 
-    worker = Worker()
-    original = github.rest
-
-    def gated(method, path, body=None):
-        if method == "POST":
-            assert [event for event, _ in worker.events] == ["verification"]
-        return original(method, path, body)
-
-    github.rest = gated
     proof = proof_for(candidate)
     proof_path = tmp_path / "proof.json"
     proof_path.write_text(json.dumps(proof))
-    result = runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=worker)
-    assert worker.events == [("verification", proof), ("publication", result)]
+    result = runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github)
     assert set(result["pull_requests"]) == {"develop"}
     assert result["head_sha"] != proof["headSha"]
     assert not any("/issues" in path or "/merge" in path for _, path, _ in github.calls)
@@ -157,7 +136,7 @@ def test_logging_to_draft_and_verified_develop_pr(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("invalid", ["failed", "unverified", "changed-file", "foreign-alert", "missing"])
 def test_unverified_candidate_cannot_write_to_github(monkeypatch, tmp_path, invalid):
-    github, worker = GitHub(), Worker()
+    github = GitHub()
     candidate = prepare(monkeypatch, github)
     proof = proof_for(candidate)
     proof_path = tmp_path / "proof.json"
@@ -169,26 +148,58 @@ def test_unverified_candidate_cannot_write_to_github(monkeypatch, tmp_path, inva
         candidate["alert_identity"] = "a" * 64
     if invalid != "missing":
         proof_path.write_text(json.dumps(proof))
-    before = list(github.calls)
+    def deny_write_token(*_args):
+        pytest.fail("Unverified candidate attempted to mint a write token")
+
+    monkeypatch.setattr(runner, "app_client", deny_write_token)
     with pytest.raises((ValueError, OSError)):
-        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=worker)
-    assert github.calls == before and not worker.events
+        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN)
 
 
-def test_verification_callback_failure_cannot_publish(monkeypatch, tmp_path):
-    github = GitHub()
-    candidate = prepare(monkeypatch, github)
-    proof_path = tmp_path / "proof.json"
-    proof_path.write_text(json.dumps(proof_for(candidate)))
+@pytest.mark.parametrize("kind", ["fatal", "nonfatal", "anr", "regression", "velocity"])
+def test_native_dispatch_kinds_and_json_remain_compatible(kind):
+    value = json.loads(ALERT.to_json())
+    value["kind"] = kind
+    alert = Alert.from_input(value)
+    bundle = runner.collect(alert, SETTINGS, github=GitHub(), logging_session=Logging())
+    assert bundle["event"]["eventId"] == "occurrence"
+    assert json.loads(alert.to_json()) == value
 
-    class Refused(Worker):
-        def verification(self, proof):
-            raise RuntimeError("proof receipt refused")
 
-    before = list(github.calls)
-    with pytest.raises(RuntimeError, match="receipt refused"):
-        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=Refused())
-    assert github.calls == before
+def test_verification_request_binds_actual_candidate_bytes():
+    value = {"alert_identity": ALERT.identity, "base_sha": PARENT, "proposal": proposal()}
+    value["proposal"]["files"][1]["content"] = value["proposal"]["files"][1]["content"].replace(
+        "package example", "package `in`.koreatech.koin",
+    )
+    request = verification_request(value, runner.APP_REPOSITORY)
+    assert request["source"] == "crashlytics" and request["repository"] == runner.APP_REPOSITORY
+    assert request["baseSha"] == PARENT
+    assert request["regression_tests"][0]["className"] == "in.koreatech.koin.CounterTest"
+    assert {item["path"]: item["sha256"] for item in request["manifest"]} == {
+        item["path"]: hashlib.sha256(item["content"].encode()).hexdigest() for item in value["proposal"]["files"]
+    }
+
+
+@pytest.mark.parametrize("invalid", ["base", "head", "manifest", "regression", "baseline", "build", "coverage"])
+def test_verification_requires_immutable_source_and_all_required_checks(tmp_path, invalid):
+    value = {"alert_identity": ALERT.identity, "base_sha": PARENT, "proposal": proposal()}
+    proof = proof_for(value)
+    path = tmp_path / "proof.json"
+    path.write_text(json.dumps(proof))
+    assert verified_candidate(value, runner.APP_REPOSITORY, path) == proof
+    if invalid == "base":
+        proof["baseSha"] = "b" * 40
+    elif invalid == "head":
+        proof["headSha"] = PARENT
+    elif invalid == "manifest":
+        proof["manifestSha256"] = "a" * 64
+    elif invalid == "coverage":
+        proof["unverifiedChecks"] = []
+    else:
+        del proof["passedChecks"][["regression", "baseline", "build"].index(invalid)]
+    path.write_text(json.dumps(proof))
+    with pytest.raises(ValueError):
+        verified_candidate(value, runner.APP_REPOSITORY, path)
 
 
 def test_retry_uses_encrypted_candidate_without_new_model_requests(monkeypatch, tmp_path):
@@ -202,11 +213,11 @@ def test_retry_uses_encrypted_candidate_without_new_model_requests(monkeypatch, 
     proof_path.write_text(json.dumps(proof_for(candidate)))
     github.fail_develop_once = True
     with pytest.raises(RuntimeError, match="interruption"):
-        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=Worker())
+        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github)
     before = len(github.calls)
     calls = len(model.requests)
     resumed = runner.publish_candidate(ALERT, SETTINGS, handoff.unseal(envelope, purpose="candidate"),
-                                       proof_path, RUN, github=github, worker=Worker())
+                                       proof_path, RUN, github=github)
     assert set(resumed["pull_requests"]) == {"develop"}
     assert len(model.requests) == calls
     assert [(method, path) for method, path, _ in github.calls[before:] if method != "GET"] == [

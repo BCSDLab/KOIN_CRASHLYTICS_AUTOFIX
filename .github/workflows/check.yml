@@ -17,15 +17,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: SimYunSup/koin-harness
-          ref: 7e43d65897089c3cb7d193b29a3c855686e1d7cb
-          path: _crashlytics-harness
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.1'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -37,11 +28,9 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.txt -r requirements-test.txt
       - name: Run Crashlytics regression tests without network access
-        env:
-          CRASHLYTICS_HARNESS_PATH: ${{ github.workspace }}/_crashlytics-harness
         run: |
           sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- \
-            /usr/bin/env "PATH=$PATH" "CRASHLYTICS_HARNESS_PATH=$CRASHLYTICS_HARNESS_PATH" \
+            /usr/bin/env "PATH=$PATH" \
             "$(command -v python)" -m pytest -q tests
       - name: Check Crashlytics workflow syntax
         run: |

@@ -1,15 +1,11 @@
 name: Crashlytics Autofix
-run-name: ${{ inputs.harness_run_id }}
+run-name: Crashlytics ${{ fromJSON(inputs.alert).issue_id }}
 
 on:
   workflow_dispatch:
     inputs:
       alert:
         description: Crashlytics alert JSON dispatched by Cloud Functions
-        required: true
-        type: string
-      harness_run_id:
-        description: Common Worker delegated run identity (no credentials)
         required: true
         type: string
 
@@ -24,8 +20,6 @@ env:
   AUTOFIX_GITHUB_REPOSITORY: ${{ vars.AUTOFIX_GITHUB_REPOSITORY || 'BCSDLab/KOIN_ANDROID' }}
   CRASHLYTICS_AUTOMATION_REPOSITORY: ${{ github.repository }}
   CRASHLYTICS_BUNDLE_ID: ${{ vars.CRASHLYTICS_BUNDLE_ID || 'in.koreatech.koin' }}
-  HARNESS_RUN_ID: ${{ inputs.harness_run_id }}
-  HARNESS_WORKER_ORIGIN: ${{ vars.AUTOFIX_HARNESS_ORIGIN }}
 
 concurrency:
   group: crashlytics-${{ fromJSON(inputs.alert).issue_id }}-${{ fromJSON(inputs.alert).app_version }}
@@ -33,10 +27,7 @@ concurrency:
 
 jobs:
   collect:
-    if: >-
-      github.repository == 'BCSDLab/KOIN_CRASHLYTICS_AUTOFIX' &&
-      startsWith(github.ref, 'refs/tags/harness-integration-') &&
-      inputs.harness_run_id != ''
+    if: github.repository == 'BCSDLab/KOIN_CRASHLYTICS_AUTOFIX' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -77,7 +68,6 @@ jobs:
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
           CRASHLYTICS_ALERT: ${{ inputs.alert }}
-          HARNESS_CALLBACK_SECRET: ${{ secrets.HARNESS_CALLBACK_SECRET }}
         run: python -m crashfix.runner --evidence-out "$RUNNER_TEMP/evidence.enc"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -231,23 +221,12 @@ jobs:
         with:
           name: crash-evidence
           path: ${{ runner.temp }}/evidence
-      - uses: actions/checkout@v4
-        with:
-          repository: SimYunSup/koin-harness
-          ref: 7e43d65897089c3cb7d193b29a3c855686e1d7cb
-          path: _crashlytics-harness
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.1'
       - name: Analyze the occurrence and seal one fix candidate
         env:
-          CRASHLYTICS_HARNESS_PATH: ${{ github.workspace }}/_crashlytics-harness
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
           CRASHLYTICS_OPENAI_API_KEY: ${{ secrets.CRASHLYTICS_OPENAI_API_KEY }}
           CRASHLYTICS_ALERT: ${{ inputs.alert }}
-          HARNESS_CALLBACK_SECRET: ${{ secrets.HARNESS_CALLBACK_SECRET }}
         run: |
           python -m crashfix.runner --evidence-in "$RUNNER_TEMP/evidence/evidence.enc" \
             --candidate-out "$RUNNER_TEMP/candidate.enc"
@@ -264,7 +243,6 @@ jobs:
     uses: ./.github/workflows/independent-verification.yml
     with:
       alert: ${{ inputs.alert }}
-      harness_run_id: ${{ inputs.harness_run_id }}
     secrets:
       CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
 
@@ -298,7 +276,6 @@ jobs:
           CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
           CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
           CRASHLYTICS_ALERT: ${{ inputs.alert }}
-          HARNESS_CALLBACK_SECRET: ${{ secrets.HARNESS_CALLBACK_SECRET }}
         run: |
           python -m crashfix.runner --candidate-in "$RUNNER_TEMP/candidate/candidate.enc" \
             --proof-in "$RUNNER_TEMP/proof/verification-proof.json"

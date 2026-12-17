@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from crashfix.draft import DraftError, DraftWorkspace, _execute
+from crashfix.draft import DraftError, DraftWorkspace
 from crashfix.source import RepositorySources
 
 
@@ -69,8 +69,7 @@ def test_write_can_create_test_but_not_production_source(tmp_path):
     'app/src/androidTest/java/example/CounterTest.java',
     'app/src/testDebug/java/example/CounterTest.java',
 ])
-def test_disallowed_paths_are_rejected_before_executor(tmp_path, monkeypatch, path):
-    monkeypatch.delenv('CRASHLYTICS_HARNESS_PATH', raising=False)
+def test_disallowed_paths_are_rejected(tmp_path, path):
     with DraftWorkspace(tmp_path) as draft:
         with pytest.raises(DraftError, match='path|Kotlin/Java'):
             write(draft, path, 'class Counter {}')
@@ -78,8 +77,7 @@ def test_disallowed_paths_are_rejected_before_executor(tmp_path, monkeypatch, pa
 
 
 @pytest.mark.parametrize('source_set', ['test', 'androidTest'])
-def test_nested_test_path_cannot_be_edited_as_existing_source(tmp_path, monkeypatch, source_set):
-    monkeypatch.delenv('CRASHLYTICS_HARNESS_PATH', raising=False)
+def test_nested_test_path_cannot_be_edited_as_existing_source(tmp_path, source_set):
     path = f'app/src/main/java/example/src/{source_set}/CounterTest.java'
     target = tmp_path / path
     target.parent.mkdir(parents=True)
@@ -91,8 +89,7 @@ def test_nested_test_path_cannot_be_edited_as_existing_source(tmp_path, monkeypa
         assert not draft.collect()
 
 
-def test_symlinked_leaves_and_ancestors_are_rejected(tmp_path, monkeypatch):
-    monkeypatch.delenv('CRASHLYTICS_HARNESS_PATH', raising=False)
+def test_symlinked_leaves_and_ancestors_are_rejected(tmp_path):
     root = tmp_path / 'base'
     root.mkdir()
     external = tmp_path / 'external'
@@ -114,23 +111,6 @@ def test_symlinked_leaves_and_ancestors_are_rejected(tmp_path, monkeypatch):
     assert not (external / Path(TEST).name).exists()
 
 
-def test_shared_scope_enforces_exact_target_and_rejects_sandbox_symlinks(tmp_path):
-    scratch = tmp_path / 'scratch'
-    scratch.mkdir()
-    outside = tmp_path / 'outside'
-    outside.write_text('class Unchanged {}')
-    target = scratch / SOURCE
-    target.parent.mkdir(parents=True)
-    target.symlink_to(outside)
-
-    with pytest.raises(DraftError, match='rejected'):
-        _execute(scratch, SOURCE, 'Write', {'path': TEST, 'content': 'class CounterTest {}'})
-    assert not (scratch / TEST).exists()
-    with pytest.raises(DraftError, match='rejected'):
-        _execute(scratch, SOURCE, 'Write', {'path': SOURCE, 'content': 'class Counter {}'})
-    assert outside.read_text() == 'class Unchanged {}'
-
-
 def test_noop_and_reverted_writes_do_not_qualify_as_patch_files(tmp_path):
     source_file(tmp_path)
     original = ORIGINAL.decode()
@@ -147,6 +127,18 @@ def test_noop_and_reverted_writes_do_not_qualify_as_patch_files(tmp_path):
         write(draft, SOURCE, original)
         assert not draft.has_edit(SOURCE)
         assert draft.collect() == []
+
+
+def test_edit_rejects_an_oversize_base_without_preventing_an_explicit_write(tmp_path):
+    original = ('class Counter {}\n// ' + '가' * 86_000).encode()
+    target = source_file(tmp_path, original)
+    with DraftWorkspace(tmp_path) as draft:
+        with pytest.raises(DraftError, match='bounded regular source'):
+            edit(draft, SOURCE, 'Counter', 'Replacement')
+        write(draft, SOURCE, 'class Replacement {}\n')
+        edit(draft, SOURCE, 'Replacement', 'Counter')
+        assert draft.collect() == [{'path': SOURCE, 'content': 'class Counter {}\n'}]
+    assert target.read_bytes() == original
 
 
 def test_final_content_size_is_measured_in_utf8_and_preserves_previous_draft(tmp_path):

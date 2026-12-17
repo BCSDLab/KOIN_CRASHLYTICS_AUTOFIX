@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from crashfix.harness import manifest_digest
+from crashfix.verification import manifest_digest
 from crashfix.publish import PublicationError, publish
 
 PARENT = '1' * 40

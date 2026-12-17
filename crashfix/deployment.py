@@ -6,7 +6,6 @@ from pathlib import Path
 
 from .config import APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID, load_settings
 from .github import app_client
-from .forwarding import harness_origin, preflight as forwarding_preflight
 
 
 def prepare() -> None:
@@ -22,7 +21,6 @@ def prepare() -> None:
         "AUTOFIX_GITHUB_REPOSITORY": APP_REPOSITORY,
         "CRASHLYTICS_AUTOMATION_REPOSITORY": AUTOMATION_REPOSITORY,
         "CRASHLYTICS_BUNDLE_ID": BUNDLE_ID,
-        "AUTOFIX_HARNESS_ORIGIN": harness_origin(),
     }
     Path(f".env.{settings.project_id}").write_text(
         "".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8",
@@ -39,6 +37,11 @@ def preflight() -> None:
     app = app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
     for branch in ("production", "develop"):
         app.rest("GET", f"/repos/{APP_REPOSITORY}/git/ref/heads/{branch}")
+    automation = app_client(settings, AUTOMATION_REPOSITORY, {"actions": "write"})
+    workflow_path = ".github/workflows/autofix.yml"
+    workflow = automation.rest("GET", f"/repos/{AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml")
+    if workflow.get("path") != workflow_path or workflow.get("state") != "active":
+        raise RuntimeError("Standalone autofix workflow is not active")
     credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     session = AuthorizedSession(credentials)
     response = session.post(
@@ -49,10 +52,8 @@ def preflight() -> None:
     )
     if response.status_code != 200:
         raise RuntimeError(f"Cloud Logging read preflight failed (HTTP {response.status_code})")
-    print("Android repository access and Cloud Logging read permission verified")
+    print("Standalone workflow, Android repository access and Cloud Logging read permission verified")
     print("Crashlytics log entries available:", bool(response.json().get("entries")))
-    forwarding_preflight(settings)
-    print("Shared harness capture, pinned workflow and develop PR policy verified")
 
 
 def main() -> None:
