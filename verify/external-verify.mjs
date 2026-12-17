@@ -84,12 +84,12 @@ export function inspectExternalSource(input, repository) {
       head.get(entry.path).mode !== '100644'
     )
       throw new Error('Manifest content or mode mismatch');
-    if (validated.profile.testPath.test(entry.path) && base.has(entry.path))
+    if (validated.profile.isRegression(entry.path) && base.has(entry.path))
       throw new Error('Baseline tests are protected');
-    if (validated.profile.sourcePath.test(entry.path) && !base.has(entry.path))
+    if (validated.profile.isSource(entry.path) && !base.has(entry.path))
       throw new Error('Only existing source files may be modified');
     if (
-      validated.profile.testPath.test(entry.path) &&
+      validated.profile.isRegression(entry.path) &&
       /\b(?:Snapshot|snapshot|toMatchSnapshot|assertSnapshot)\b/.test(blob(repository, head.get(entry.path)).toString())
     )
       throw new Error('Snapshot assertions are not independent regression evidence');
@@ -134,7 +134,7 @@ export function assembleCandidate(bundle, repository) {
       throw new Error('Candidate bytes do not match manifest');
     remaining.delete(file.path);
     const existing = base.get(file.path);
-    if (profile.testPath.test(file.path) ? existing : existing?.mode !== '100644')
+    if (profile.isRegression(file.path) ? existing : existing?.mode !== '100644')
       throw new Error('Candidate cannot replace baseline tests or change source modes');
   }
 
@@ -456,7 +456,7 @@ export function runExternalVerification(input, options = {}) {
     const existing = [];
     const relevantTasks = new Set(inspected.tests.map((test) => regressionTask(test.path)));
     for (const [path, entry] of inspected.base) {
-      if (!inspected.profile.testPath.test(path) || !relevantTasks.has(regressionTask(path))) continue;
+      if (!inspected.profile.isRegression(path) || !relevantTasks.has(regressionTask(path))) continue;
       const source = blob(repository, entry).toString();
       const packageName = /\bpackage\s+([\w.`]+)/.exec(source)?.[1].replaceAll('`', '');
       const name = /(?:^|\/)([^/]+)\.(?:java|kt)$/.exec(path)?.[1];

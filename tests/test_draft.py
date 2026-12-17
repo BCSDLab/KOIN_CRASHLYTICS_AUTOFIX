@@ -6,8 +6,8 @@ from crashfix.draft import DraftError, DraftWorkspace
 from crashfix.source import RepositorySources
 
 
-SOURCE = 'app/src/main/java/example/Counter.kt'
-TEST = 'app/src/test/java/example/CounterTest.java'
+SOURCE = 'koin/src/main/java/example/Counter.kt'
+TEST = 'koin/src/test/java/example/CounterTest.java'
 ORIGINAL = b'class Counter {\r\n    fun value() = 1\r\n}\r\n'
 
 
@@ -63,11 +63,11 @@ def test_write_can_create_test_but_not_production_source(tmp_path):
 
 
 @pytest.mark.parametrize('path', [
-    '/app/src/test/Counter.kt', 'app/src/test/../Counter.kt', 'app/src//test/Counter.kt',
-    'app/src/test/.fixture/Counter.kt', 'app/src/test/Counter.kts', 'app/src/test/Bad\x00.kt',
-    'app/src/test/secrets/Counter.kt',
-    'app/src/androidTest/java/example/CounterTest.java',
-    'app/src/testDebug/java/example/CounterTest.java',
+    '/koin/src/test/java/CounterTest.kt', 'koin/src/test/java/../CounterTest.kt', 'koin/src//test/java/CounterTest.kt',
+    'koin/src/test/java/.fixture/CounterTest.kt', 'koin/src/test/java/CounterTest.kts', 'koin/src/test/java/Bad\x00Test.kt',
+    'koin/src/test/java/SeCrEtS/CounterTest.kt', 'business/src/main/java/example/Counter.kt',
+    'koin/src/test/java/example/CounterRegression.kt', 'koin/src/test/java/example/CounterTest.kt\n',
+    'koin/src/androidTest/java/example/CounterTest.java', 'koin/src/testDebug/java/example/CounterTest.java',
 ])
 def test_disallowed_paths_are_rejected(tmp_path, path):
     with DraftWorkspace(tmp_path) as draft:
@@ -77,8 +77,9 @@ def test_disallowed_paths_are_rejected(tmp_path, path):
 
 
 @pytest.mark.parametrize('source_set', ['test', 'androidTest'])
-def test_nested_test_path_cannot_be_edited_as_existing_source(tmp_path, source_set):
-    path = f'app/src/main/java/example/src/{source_set}/CounterTest.java'
+@pytest.mark.parametrize('parent', ['', 'example/'])
+def test_nested_test_path_cannot_be_edited_as_existing_source(tmp_path, source_set, parent):
+    path = f'koin/src/main/java/{parent}src/{source_set}/CounterTest.java'
     target = tmp_path / path
     target.parent.mkdir(parents=True)
     text = 'class CounterTest {}'
@@ -151,9 +152,30 @@ def test_final_content_size_is_measured_in_utf8_and_preserves_previous_draft(tmp
         assert draft.collect() == [{'path': SOURCE, 'content': content}]
 
 
+def test_feature_named_src_can_create_a_regression_test(tmp_path):
+    path = 'feature/src/src/test/kotlin/example/CounterTests.kt'
+    with DraftWorkspace(tmp_path) as draft:
+        write(draft, path, 'class CounterTests {}')
+        assert draft.collect() == [{'path': path, 'content': 'class CounterTests {}'}]
+    assert not (tmp_path / path).exists()
+
+
+def test_draft_cannot_change_a_baseline_test(tmp_path):
+    baseline = tmp_path / TEST
+    baseline.parent.mkdir(parents=True)
+    baseline.write_text('class CounterTest {}')
+    with DraftWorkspace(tmp_path) as draft:
+        with pytest.raises(DraftError, match='Baseline tests are protected'):
+            edit(draft, TEST, '{}', '{ void run() {} }')
+        with pytest.raises(DraftError, match='Baseline tests are protected'):
+            write(draft, TEST, 'class CounterTest { void run() {} }')
+        assert not draft.collect()
+    assert baseline.read_text() == 'class CounterTest {}'
+
+
 def test_manifest_limits_actual_changes_and_sorts_by_path(tmp_path):
     source_file(tmp_path)
-    paths = [f'app/src/test/java/example/CounterTest{i:02d}.kt' for i in range(17)]
+    paths = [f'koin/src/test/java/example/Counter{i:02d}Test.kt' for i in range(17)]
     with DraftWorkspace(tmp_path) as draft:
         for path in reversed(paths[:16]):
             write(draft, path, 'class CounterTest {}')

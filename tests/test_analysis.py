@@ -8,8 +8,8 @@ from crashfix.analysis import AnalysisError, analyze as analyze_report, validate
 from crashfix.draft import DraftWorkspace
 
 
-SOURCE = 'app/src/main/java/example/Counter.kt'
-TEST = 'app/src/test/java/example/CounterTest.kt'
+SOURCE = 'koin/src/main/java/example/Counter.kt'
+TEST = 'koin/src/test/java/example/CounterTest.kt'
 
 
 def proposal():
@@ -144,7 +144,7 @@ def test_requires_changed_original_source_and_test(tmp_path):
     with pytest.raises(AnalysisError, match='Unchanged'):
         validate_proposal(value, tmp_path)
     value = proposal()
-    value['files'][0]['path'] = 'app/src/main/java/New.kt'
+    value['files'][0]['path'] = 'koin/src/main/java/New.kt'
     with pytest.raises(AnalysisError, match='existing'):
         validate_proposal(value, tmp_path)
     value = proposal()
@@ -814,7 +814,7 @@ def test_read_file_resumes_long_unicode_line_beyond_source_output_bound(tmp_path
 def test_test_package_does_not_bypass_production_file_scope(tmp_path):
     Sources(tmp_path)
     value = proposal()
-    value['files'][1]['path'] = 'app/src/main/java/tests/NewTest.kt'
+    value['files'][1]['path'] = 'koin/src/main/java/tests/NewTest.kt'
     value['regression_tests'][0]['path'] = value['files'][1]['path']
     with pytest.raises(AnalysisError, match='existing'):
         validate_proposal(value, tmp_path)

@@ -1,5 +1,6 @@
 """Bounded source investigation returning a cause report and untrusted patch draft."""
 import json
+import re
 import time
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -51,28 +52,36 @@ class AnalysisError(RuntimeError):
     pass
 
 
+_PATCH_PATHS = json.loads(Path(__file__).with_name('android-patch-paths.json').read_text(encoding='utf-8'))
+_PATCH_RELATIVE = re.compile(_PATCH_PATHS['relative'])
+_PATCH_PRIVATE = re.compile(_PATCH_PATHS['privatePart'], re.IGNORECASE | re.ASCII)
+_PATCH_NESTED_TEST = re.compile(_PATCH_PATHS['nestedTest'], re.IGNORECASE | re.ASCII)
+_PATCH_ROOT = re.compile(_PATCH_PATHS['sourceRoot'])
+_PATCH_SOURCE = re.compile(_PATCH_PATHS['unitFile'])
+_PATCH_TEST = re.compile(_PATCH_PATHS['regressionFile'])
+MAX_PATCH_FILES = 16
+
+
 def validate_path(path):
-    if not isinstance(path, str) or '\\' in path:
-        raise AnalysisError('Invalid source path')
-    p = PurePosixPath(path)
-    if p.is_absolute() or str(p) != path or any(x in ('', '.', '..') or x.startswith('.') for x in p.parts):
+    if (not isinstance(path, str) or len(path) > 4095 or '..' in path
+            or not _PATCH_RELATIVE.fullmatch(path) or _PATCH_PRIVATE.search(path)):
         raise AnalysisError('Unsafe source path')
-    source_path = path.partition('/src/')[2]
-    if p.suffix not in ('.kt', '.java') or not source_path.startswith(
-        ('main/java/', 'main/kotlin/', 'test/java/', 'test/kotlin/'),
-    ):
-        raise AnalysisError('Only Kotlin/Java src/main source and src/test unit tests may change')
-    if source_path.startswith('main/'):
-        for directory, child in zip(p.parts, p.parts[1:]):
-            if directory == 'src':
-                source_set = child.lower()
-                if source_set.startswith('test') or source_set.endswith('test'):
-                    raise AnalysisError('Nested test source sets may not be edited as production source')
-    return p
+    root = _PATCH_ROOT.match(path)
+    file = path.rsplit('/', 1)[-1]
+    if root and root[2] == 'main' and _PATCH_SOURCE.fullmatch(file):
+        if _PATCH_NESTED_TEST.search(path[root.end():]):
+            raise AnalysisError('Nested test source sets may not be edited as production source')
+    elif not (root and root[2] == 'test' and _PATCH_TEST.fullmatch(file)):
+        raise AnalysisError('Use Kotlin/Java src/main source or new src/test unit tests named *Test or *Tests in koin, domain, data, core or feature modules')
+    return PurePosixPath(path)
+
+
+def patch_module(path):
+    return _PATCH_ROOT.match(path)[1]
 
 
 def _is_test(path):
-    return path.partition('/src/')[2].startswith('test/')
+    return _PATCH_ROOT.match(path)[2] == 'test'
 
 
 def _safe_file(root, path):
@@ -108,6 +117,8 @@ def validate_proposal(value, root=None):
         raise AnalysisError('Patch files and regression descriptions must be arrays')
     if not value['regression_tests'] or not value['files']:
         raise AnalysisError('Patch and regression tests are required')
+    if len(value['files']) > MAX_PATCH_FILES:
+        raise AnalysisError(f'Patch file count exceeds {MAX_PATCH_FILES}')
     seen = set()
     changed_source = False
     tests = set()
@@ -127,9 +138,12 @@ def validate_proposal(value, root=None):
             changed_source = True
         if root is not None:
             target = _safe_file(Path(root), path)
-            if not target.exists() and not _is_test(path):
+            if _is_test(path):
+                if target.exists():
+                    raise AnalysisError('Baseline tests are protected')
+            elif not target.exists():
                 raise AnalysisError('Production edits must target existing source')
-            if target.exists() and target.read_text() == item['content']:
+            elif target.read_bytes() == item['content'].encode():
                 raise AnalysisError('Unchanged patch file')
     if not changed_source or not tests:
         raise AnalysisError('Production fix and regression test changes are required')
@@ -139,6 +153,8 @@ def validate_proposal(value, root=None):
             raise AnalysisError('Invalid regression test description')
         if not isinstance(test['path'], str) or test['path'] not in tests:
             raise AnalysisError('Regression test description must name a patched test')
+        if test['path'] in documented:
+            raise AnalysisError('Duplicate regression test description')
         documented.add(test['path'])
     if tests != documented:
         raise AnalysisError('Every changed regression test must be documented')

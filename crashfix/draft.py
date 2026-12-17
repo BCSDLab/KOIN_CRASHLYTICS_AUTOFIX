@@ -2,16 +2,13 @@
 from __future__ import annotations
 
 import os
-import re
 import stat
 from pathlib import Path
 
-from .source import MAX_FILE_BYTES, MAX_READ_LINES, SourceError, _parts
+from .source import MAX_FILE_BYTES, MAX_READ_LINES
 
-_MAX_FILES = 16
 _MAX_CONTENT_BYTES = 200_000
 _MAX_EDIT_MATCH_BYTES = 256_000
-_PATH_PATTERN = re.compile(r'[A-Za-z0-9_./$()-]+')
 _TOOL_FIELDS = {'Edit': {'path', 'oldText', 'newText'}, 'Write': {'path', 'content'}}
 
 
@@ -22,12 +19,9 @@ class DraftError(ValueError):
 def _safe_path(path: str) -> tuple[str, ...]:
     from .analysis import AnalysisError, validate_path
 
-    if not isinstance(path, str) or len(path) > 4095 or not _PATH_PATTERN.fullmatch(path):
-        raise DraftError('Invalid source path')
     try:
-        validate_path(path)
-        return _parts(path)
-    except (AnalysisError, SourceError) as exc:
+        return validate_path(path).parts
+    except AnalysisError as exc:
         raise DraftError(str(exc)) from exc
 
 
@@ -97,7 +91,7 @@ class DraftWorkspace:
         self._edits.clear()
 
     def apply(self, name: str, args: dict) -> str:
-        from .analysis import _is_test
+        from .analysis import MAX_PATCH_FILES, _is_test
 
         if not isinstance(name, str) or name not in _TOOL_FIELDS:
             raise DraftError('Unsupported draft tool')
@@ -116,7 +110,10 @@ class DraftWorkspace:
                 raise DraftError('Edit requires nonempty old text')
 
         original = _read_bytes(self._production, parts, MAX_FILE_BYTES, missing_ok=True)
-        if original is None and not _is_test(path):
+        if _is_test(path):
+            if original is not None:
+                raise DraftError('Baseline tests are protected')
+        elif original is None:
             raise DraftError('Production edits must target existing source')
         current = self._edits.get(path)
         if name == 'Edit' and current is None and original is not None and len(original) > _MAX_EDIT_MATCH_BYTES:
@@ -141,8 +138,8 @@ class DraftWorkspace:
         if content == base:
             del self._edits[path]
             return f'Reverted {path}'
-        if current is None and len(self._edits) >= _MAX_FILES:
-            raise DraftError('Draft file count exceeds 16')
+        if current is None and len(self._edits) >= MAX_PATCH_FILES:
+            raise DraftError(f'Draft file count exceeds {MAX_PATCH_FILES}')
         self._edits[path] = content
         return f'Updated {path}'
 

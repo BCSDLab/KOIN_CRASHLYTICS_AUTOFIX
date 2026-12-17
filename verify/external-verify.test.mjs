@@ -202,6 +202,23 @@ test('rejects setup errors, skipped tests, absent assertions and report symlinks
   assert.throws(() => junitEvidence(directory, 'a.Test'), /Symlink/);
 });
 
+test('rejects forbidden draft paths at independent handoff', (t) => {
+  const { request } = fixture(t);
+  for (const path of ['business/src/main/java/example/Counter.kt', 'domain/src/test/java/example/CounterRegression.kt',
+    'domain/src/test/java/Secrets/CounterTest.kt', 'domain/src/test/java/example/CounterTest.kt\n']) {
+    const manifest = request.manifest.map((entry, index) => index ? { ...entry, path } : entry);
+    assert.throws(() => validateExternalInput({ ...request, manifest }, { unassembled: true }), /Forbidden/);
+  }
+});
+
+test('assigns a feature named src to its actual module', (t) => {
+  const { request } = fixture(t);
+  const move = (path) => path.replace(/^domain\//, 'feature/src/');
+  request.manifest.forEach((entry) => { entry.path = move(entry.path); });
+  request.regression_tests[0].path = move(request.regression_tests[0].path);
+  assert.deepEqual([...validateExternalInput(request, { unassembled: true }).modules], ['feature/src']);
+});
+
 test('rejects supplied commands and invalid source binding', (t) => {
   const { input } = fixture(t);
   assert.throws(() => validateExternalInput({ ...input, command: 'echo passed' }), /configuration/);

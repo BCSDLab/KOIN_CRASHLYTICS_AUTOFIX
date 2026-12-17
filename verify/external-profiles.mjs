@@ -1,17 +1,25 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const CLASS = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
-const SAFE_PATH = /^[A-Za-z0-9_./-]+$/;
+const paths = JSON.parse(readFileSync(new URL('../crashfix/android-patch-paths.json', import.meta.url), 'utf8'));
+const exact = (pattern) => new RegExp(`^(?:${pattern})(?![\\s\\S])`);
+const relative = exact(paths.relative);
+const privatePart = new RegExp(paths.privatePart, 'i');
+const nestedTest = new RegExp(paths.nestedTest, 'i');
+const sourceRoot = new RegExp(paths.sourceRoot);
+const unitFile = exact(paths.unitFile);
+const regressionFile = exact(paths.regressionFile);
+const fileName = (path) => path.slice(path.lastIndexOf('/') + 1);
+const MAX_FILES = 16;
 const androidProfile = Object.freeze({
   source: 'crashlytics',
   java: 17,
   sdk: 36,
-  sourcePath:
-    /^(?:koin|domain|data|core(?:\/[a-zA-Z0-9_-]+)?|feature\/[a-zA-Z0-9_-]+)\/src\/main\/(?:java|kotlin)\/.+\.(?:kt|java)$/,
-  testPath:
-    /^(?:koin|domain|data|core(?:\/[a-zA-Z0-9_-]+)?|feature\/[a-zA-Z0-9_-]+)\/src\/test\/(?:java|kotlin)\/.+(?:Test|Tests)\.(?:kt|java)$/,
+  isSource: (path) => sourceRoot.exec(path)?.[2] === 'main' && unitFile.test(fileName(path)),
+  isRegression: (path) => sourceRoot.exec(path)?.[2] === 'test' && regressionFile.test(fileName(path)),
 });
 
 export function manifestDigest(manifest) {
@@ -43,54 +51,65 @@ export function validateExternalInput(input, { unassembled = false } = {}) {
   if (
     !Array.isArray(input.manifest) ||
     !input.manifest.length ||
-    input.manifest.length > 100 ||
+    input.manifest.length > MAX_FILES ||
     !Array.isArray(tests) ||
     !tests.length ||
-    tests.length > 20
+    tests.length >= input.manifest.length
   )
     throw new Error('Missing bounded manifest or regression tests');
-  const paths = new Set();
+  const manifestPaths = new Set();
+  const modules = new Set();
   for (const entry of input.manifest) {
     if (
       !entry ||
       Object.keys(entry).sort().join(',') !== 'path,sha256' ||
       typeof entry.path !== 'string' ||
-      !SAFE_PATH.test(entry.path) ||
+      entry.path.length > 4095 ||
+      !relative.test(entry.path) ||
       entry.path.includes('..') ||
-      entry.path.split('/').some((part) => !part || part.startsWith('.')) ||
+      privatePart.test(entry.path) ||
       typeof entry.sha256 !== 'string' ||
       !DIGEST.test(entry.sha256) ||
-      paths.has(entry.path) ||
-      !(profile.sourcePath.test(entry.path) || profile.testPath.test(entry.path))
+      manifestPaths.has(entry.path) ||
+      !(profile.isSource(entry.path) || profile.isRegression(entry.path))
     )
       throw new Error('Forbidden manifest entry');
-    if (/(?:^|\/)src\/main(?:\/|$)/.test(entry.path) && /(?:^|\/)src\/(?:test|androidTest)(?:\/|$)/.test(entry.path))
+    if (profile.isSource(entry.path) && nestedTest.test(entry.path.slice(sourceRoot.exec(entry.path)[0].length)))
       throw new Error('Protected test path nested inside source');
-    paths.add(entry.path);
+    manifestPaths.add(entry.path);
+    modules.add(verificationModule(entry.path));
   }
   const classes = new Set();
+  const testPaths = new Set();
   for (const test of tests) {
     if (
       !test ||
       Object.keys(test).sort().join(',') !== 'className,path' ||
-      !profile.testPath.test(test.path) ||
-      !paths.has(test.path) ||
+      typeof test.path !== 'string' ||
+      !profile.isRegression(test.path) ||
+      !manifestPaths.has(test.path) ||
+      testPaths.has(test.path) ||
       typeof test.className !== 'string' ||
       !CLASS.test(test.className) ||
-      classes.has(test.className)
+      classes.has(`${verificationModule(test.path)}:${test.className}`)
     )
       throw new Error('Invalid regression test');
-    classes.add(test.className);
+    classes.add(`${verificationModule(test.path)}:${test.className}`);
+    testPaths.add(test.path);
   }
   if (
-    input.manifest.some((entry) => profile.testPath.test(entry.path) && !tests.some((test) => test.path === entry.path))
+    input.manifest.some((entry) => profile.isRegression(entry.path) && !testPaths.has(entry.path))
   )
     throw new Error('Undeclared regression test');
-  return { profile, tests, manifestSha256: manifestDigest(input.manifest) };
+  return { profile, tests, modules, manifestSha256: manifestDigest(input.manifest) };
+}
+
+export function verificationModule(path) {
+  return sourceRoot.exec(path)?.[1];
 }
 
 export function verificationTasks(path) {
-  const module = path.split('/src/test/')[0].replaceAll('/', ':');
+  const module = verificationModule(path).replaceAll('/', ':');
   if (module === 'domain')
     return {
       test: ':domain:test',
