@@ -3,11 +3,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from crashfix import runner
+from crashfix import handoff, runner
+from crashfix.harness import manifest_digest
+from crashfix.verification import verification_request
 from crashfix.github import GitHubError
 from crashfix.models import Alert
 from test_publish import GitHub as PublicationGitHub, PARENT, RUN, SOURCE, TEST, proposal
-from test_analysis import usage
+from test_analysis import call, tool_results, usage
 
 
 ALERT = Alert("issue", "1:123:android:abc", "5.2.5", "delivery", "2026-12-02T04:44:11Z", "Crash", "", "nonfatal")
@@ -62,24 +64,70 @@ class Logging:
 
 
 class Model:
-    def __init__(self, value=None):
+    def __init__(self, value=None, *, read_back=False):
         self.requests = []
-        self.value = proposal() if value is None else value
+        value = proposal() if value is None else value
+        self.files = value["files"]
+        self.report = {key: item for key, item in value.items() if key != "files"}
+        self.read_back = read_back
+
     def post(self, url, **kwargs):
         assert url == "https://api.openai.com/v1/responses"
-        self.requests.append(kwargs["json"])
-        return Response({"status": "completed", "usage": usage(), "output": [{"type": "message", "content": [
-            {"type": "output_text", "text": json.dumps(self.value)}]}]})
+        body = kwargs["json"]
+        self.requests.append(body)
+        turn = len(self.requests)
+        if self.read_back and turn in (1, 3):
+            output = [call("read_file", {
+                "checkout": "production", "path": SOURCE, "start": 1, "end": 1, "offset": 0,
+            }, f"read-{turn}")]
+        elif self.files and turn == (2 if self.read_back else 1):
+            output = [
+                call("Edit", {"path": self.files[0]["path"], "oldText": ORIGINAL,
+                              "newText": self.files[0]["content"]}, "edit"),
+                call("Write", self.files[1], "test"),
+            ]
+        else:
+            output = [{"type": "message", "content": [
+                {"type": "output_text", "text": json.dumps(self.report)},
+            ]}]
+        return Response({"status": "completed", "usage": usage(), "output": output})
 
 
-def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkeypatch):
-    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "test-api-key")
-    github, logging, model = GitHub(), Logging(), Model()
-    result = runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
-    assert set(result["pull_requests"]) == {"production", "develop"}
-    assert result["issue"]["url"] == f"https://github.com/example/app/issues/{result['issue']['number']}"
-    assert len(github.issues) == 1
-    assert len(model.requests) == 1
+class Worker:
+    def __init__(self):
+        self.events = []
+
+    def verification(self, proof):
+        self.events.append(("verification", proof))
+
+    def publication(self, result):
+        self.events.append(("publication", result))
+
+
+def prepare(monkeypatch, github, model=None, logging=None, evidence=None):
+    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "isolated-key")
+    return runner.prepare_candidate(ALERT, SETTINGS, github=github, model_session=model or Model(),
+                                    logging_session=logging or Logging(), evidence=evidence)
+
+
+def proof_for(candidate):
+    request = verification_request(candidate, runner.APP_REPOSITORY)
+    return {"state": "passed", "baseSha": request["baseSha"], "headSha": "9" * 40,
+            "manifestSha256": manifest_digest(request["manifest"]),
+            "passedChecks": [*["base-fail-fixed-pass:" + test["className"] for test in request["regression_tests"]],
+                             "preserved-behavior:example.CounterExistingTest", "relevant-static-build"],
+            "unverifiedChecks": ["original-apk-avd-replay", "full-android-build"]}
+
+
+def test_logging_to_draft_and_verified_develop_pr(monkeypatch, tmp_path):
+    github, logging, model = GitHub(), Logging(), Model(read_back=True)
+    candidate = prepare(monkeypatch, github, model, logging)
+    assert not github.prs and not any(method == "POST" for method, _, _ in github.calls)
+    initial_read = json.loads(tool_results(model.requests[1])[-1]["output"])
+    edited_read = json.loads(tool_results(model.requests[-1])[-1]["output"])
+    assert initial_read["file"] == "1: " + ORIGINAL.rstrip("\n")
+    assert edited_read["file"] == "1: " + model.files[0]["content"].rstrip("\n")
+    assert candidate["proposal"]["files"] == model.files
     evidence = json.loads(model.requests[0]["input"][0]["content"])
     assert evidence["event"]["eventId"] == "occurrence"
     assert [crumb["title"] for crumb in evidence["event"]["breadcrumbs"]] == [f"event-{n}" for n in range(13)]
@@ -87,80 +135,105 @@ def test_logging_to_source_analysis_and_immediate_paired_pr_without_merge(monkey
     assert evidence["trace"]["frames"][frame_ref]["frame"]["line"] == 1
     assert evidence["event"]["_source_revisions"]["release_mapping_confirmed"] is False
     assert "private-user" not in json.dumps(evidence) and "private-token" not in json.dumps(evidence)
-    posts = [body for method, path, body in github.calls if method == "POST" and path.endswith("/pulls")]
-    assert all(not body["draft"] and TEST in body["body"] and f"#{result['issue']['number']}" in body["body"] for body in posts)
-    assert not any("/merge" in path for _, path, _ in github.calls)
 
-
-@pytest.mark.parametrize("interruption", ["checkpoint", "branch", "production_pr"])
-def test_interrupted_publication_resumes_without_logging_or_model_recharge(monkeypatch, interruption):
-    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "test-api-key")
-    github, logging, model = GitHub(), Logging(), Model()
+    worker = Worker()
     original = github.rest
-    def interrupt(method, path, body=None):
+
+    def gated(method, path, body=None):
         if method == "POST":
-            if interruption == "checkpoint" and path.endswith("/git/refs") and body["ref"].startswith("refs/heads/"):
-                raise RuntimeError("publication interruption before branch")
-            if interruption == "branch" and path.endswith("/pulls"):
-                raise RuntimeError("publication interruption before first PR")
+            assert [event for event, _ in worker.events] == ["verification"]
         return original(method, path, body)
-    github.rest = interrupt
-    github.fail_develop_once = interruption == "production_pr"
+
+    github.rest = gated
+    proof = proof_for(candidate)
+    proof_path = tmp_path / "proof.json"
+    proof_path.write_text(json.dumps(proof))
+    result = runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=worker)
+    assert worker.events == [("verification", proof), ("publication", result)]
+    assert set(result["pull_requests"]) == {"develop"}
+    assert result["head_sha"] != proof["headSha"]
+    assert not any("/issues" in path or "/merge" in path for _, path, _ in github.calls)
+
+
+@pytest.mark.parametrize("invalid", ["failed", "unverified", "changed-file", "foreign-alert", "missing"])
+def test_unverified_candidate_cannot_write_to_github(monkeypatch, tmp_path, invalid):
+    github, worker = GitHub(), Worker()
+    candidate = prepare(monkeypatch, github)
+    proof = proof_for(candidate)
+    proof_path = tmp_path / "proof.json"
+    if invalid in {"failed", "unverified"}:
+        proof["state"] = invalid
+    elif invalid == "changed-file":
+        candidate["proposal"]["files"][0]["content"] += "// not tested\n"
+    elif invalid == "foreign-alert":
+        candidate["alert_identity"] = "a" * 64
+    if invalid != "missing":
+        proof_path.write_text(json.dumps(proof))
+    before = list(github.calls)
+    with pytest.raises((ValueError, OSError)):
+        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=worker)
+    assert github.calls == before and not worker.events
+
+
+def test_verification_callback_failure_cannot_publish(monkeypatch, tmp_path):
+    github = GitHub()
+    candidate = prepare(monkeypatch, github)
+    proof_path = tmp_path / "proof.json"
+    proof_path.write_text(json.dumps(proof_for(candidate)))
+
+    class Refused(Worker):
+        def verification(self, proof):
+            raise RuntimeError("proof receipt refused")
+
+    before = list(github.calls)
+    with pytest.raises(RuntimeError, match="receipt refused"):
+        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=Refused())
+    assert github.calls == before
+
+
+def test_retry_uses_encrypted_candidate_without_new_model_requests(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRASHLYTICS_GITHUB_APP_PRIVATE_KEY", "isolated-key")
+    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
+    github, model = GitHub(), Model()
+    candidate = prepare(monkeypatch, github, model)
+    envelope = tmp_path / "candidate.enc"
+    handoff.seal(candidate, envelope, purpose="candidate")
+    proof_path = tmp_path / "proof.json"
+    proof_path.write_text(json.dumps(proof_for(candidate)))
+    github.fail_develop_once = True
     with pytest.raises(RuntimeError, match="interruption"):
-        runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
-    github.rest = original
+        runner.publish_candidate(ALERT, SETTINGS, candidate, proof_path, RUN, github=github, worker=Worker())
     before = len(github.calls)
-    logging_calls_after_failure = logging.calls
-    result = runner.run(ALERT, SETTINGS, github=github, logging_session=logging, model_session=model, run_url=RUN)
-    assert set(result["pull_requests"]) == {"production", "develop"}
-    assert len(model.requests) == 1
-    assert logging.calls == logging_calls_after_failure
-    assert len(github.issues) == 1
-    assert all(result["issue"]["url"] in issue["html_url"] for issue in github.issues.values())
-    assert not any(method in {"PATCH", "PUT", "DELETE"} and "/pulls/" in path for method, path, _ in github.calls[before:])
-    assert not any(method == "POST" and path.endswith(("/git/commits", "/git/trees"))
-                   for method, path, _ in github.calls[before:])
+    calls = len(model.requests)
+    resumed = runner.publish_candidate(ALERT, SETTINGS, handoff.unseal(envelope, purpose="candidate"),
+                                       proof_path, RUN, github=github, worker=Worker())
+    assert set(resumed["pull_requests"]) == {"develop"}
+    assert len(model.requests) == calls
+    assert [(method, path) for method, path, _ in github.calls[before:] if method != "GET"] == [
+        ("POST", "/repos/" + github.repository + "/pulls"),
+    ]
 
 
 def test_foreign_app_is_rejected_before_any_external_work():
     with pytest.raises(ValueError, match="Firebase app"):
-        runner.run(ALERT, SimpleNamespace(app_id="other"), github=object())
+        runner.prepare_candidate(ALERT, SimpleNamespace(app_id="other"), github=object())
 
 
-@pytest.mark.parametrize("invalid", ["empty_patch", "unsafe_path", "missing_preservation"])
-def test_completed_cause_issue_survives_invalid_fix_draft(tmp_path, monkeypatch, invalid):
+@pytest.mark.parametrize("invalid", ["empty_patch", "unsafe_path", "missing_preservation", "missing_cause"])
+def test_invalid_report_or_draft_never_mutates_github(monkeypatch, invalid):
     from crashfix.analysis import AnalysisError
-    from crashfix.handoff import unseal
-    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "isolated-api-key")
-    monkeypatch.setenv("CRASHLYTICS_GITHUB_APP_PRIVATE_KEY", "isolated-encryption-key")
-    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
+
     value = proposal()
     if invalid == "empty_patch":
         value["files"] = []
     elif invalid == "unsafe_path":
         value["files"][0]["path"] = "../outside.kt"
-    else:
+    elif invalid == "missing_preservation":
         value["preserved_behaviors"] = []
-    github, model = GitHub(), Model(value)
-    checkpoint = tmp_path / "issue.enc"
-    with pytest.raises(AnalysisError):
-        runner.run(ALERT, SETTINGS, github=github, logging_session=Logging(), model_session=model,
-                   run_url=RUN, issue_out=checkpoint)
-    assert len(github.issues) == 1 and not github.prs and github.ref is None
-    created = next(iter(github.issues.values()))
-    assert value["cause"] in created["body"] and value["solution"] in created["body"]
-    recorded = unseal(checkpoint, purpose="issue")
-    assert recorded["issue"]["number"] == created["number"]
-    assert recorded["alert_identity"] == ALERT.identity
-    assert len(model.requests) == 1
-
-
-def test_missing_cause_does_not_create_a_fake_analysis_issue(monkeypatch):
-    from crashfix.analysis import AnalysisError
-    monkeypatch.setenv("CRASHLYTICS_OPENAI_API_KEY", "isolated-api-key")
-    value = proposal()
-    value["cause"] = ""
+    else:
+        value["files"] = []
+        value["cause"] = ""
     github = GitHub()
     with pytest.raises(AnalysisError):
-        runner.run(ALERT, SETTINGS, github=github, logging_session=Logging(), model_session=Model(value), run_url=RUN)
-    assert not github.issues and not github.prs
+        prepare(monkeypatch, github, Model(value))
+    assert not github.prs and not any(method == "POST" for method, _, _ in github.calls)

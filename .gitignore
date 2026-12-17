@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 .env*
 gha-creds-*.json
+google-services.json
+venv/
+_crashlytics-harness/

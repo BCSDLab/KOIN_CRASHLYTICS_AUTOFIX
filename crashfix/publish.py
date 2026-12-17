@@ -1,22 +1,18 @@
-"""Analyzed cause issues and ordinary paired PRs, with durable recovery."""
-import base64
-import binascii
+"""Publish verified changes to develop without changing an existing PR."""
 import hashlib
 import json
 import re
 from urllib.parse import quote
 
-from .analysis import _is_test, validate_analysis, validate_proposal, validate_path
+from .analysis import _is_test, validate_path, validate_proposal
 from .github import is_bot_commit
+from .harness import manifest_digest
 
-MARKER = 'Crashfix-Publication-v1: '
-CURRENT_MARKER = 'Crashfix-Publication-v2: '
-TARGETS = ('production', 'develop')
 ANALYSIS_START = '<!-- Crashfix-Cause-Analysis:start -->'
 ANALYSIS_END = '<!-- Crashfix-Cause-Analysis:end -->'
 ISSUE_PREFIX = '<!-- Crashfix-Cause-Issue-v1:'
 FIREBASE_URL = re.compile(r'https://console\.firebase\.google\.com/project/[A-Za-z0-9-]+/crashlytics/app/android:[A-Za-z0-9_.]+/issues/[A-Za-z0-9_-]+')
-MAX_ISSUE_PAGES = 10
+SHA = re.compile(r'[0-9a-f]{40}')
 
 
 class PublicationError(RuntimeError):
@@ -135,370 +131,134 @@ def validate_issue(github, alert, issue):
     return _issue_record(github, alert, descriptor, record)
 
 
-def _find_issue(github, alert, crashlytics_url):
-    matches = []
-    marker = issue_marker(alert)
-    for page in range(1, MAX_ISSUE_PAGES + 1):
-        records = github.rest('GET', _base(github) + f'/issues?state=all&creator={quote(github.bot_login, safe="")}&per_page=100&page={page}')
-        if not isinstance(records, list) or len(records) > 100:
-            raise PublicationError('Invalid repository issue listing')
-        for record in records:
-            if 'pull_request' in record or record.get('user', {}).get('login') != github.bot_login:
-                continue
-            body = record.get('body') or ''
-            if not isinstance(body, str):
-                continue
-            if marker not in body and not _legacy_matches(alert, body, crashlytics_url):
-                continue
-            descriptor = {'number': record.get('number'), 'url': record.get('html_url')}
-            matches.append(_issue_record(github, alert, descriptor, record, crashlytics_url=crashlytics_url))
-        if len(records) < 100:
-            break
-    else:
-        raise PublicationError('Repository issue pagination limit reached; refusing duplicate issue')
-    if len(matches) > 1:
-        raise PublicationError('Ambiguous existing cause issues')
-    return matches[0] if matches else None
+def _verified_files(proposal, base_sha, proof):
+    files = proposal['files']
+    manifest = [{'path': item['path'], 'sha256': hashlib.sha256(item['content'].encode()).hexdigest()}
+                for item in files]
+    if (not isinstance(base_sha, str) or not SHA.fullmatch(base_sha)
+            or proof['state'] != 'passed' or proof['baseSha'] != base_sha
+            or proof['manifestSha256'] != manifest_digest(manifest)):
+        raise PublicationError('Verification does not bind this candidate')
+    return files
 
 
-def _managed_body(existing, analysis):
-    starts, ends = existing.count(ANALYSIS_START), existing.count(ANALYSIS_END)
-    if starts == ends == 0:
-        # A pre-existing bot marker outside our block must remain untouched.
-        if ISSUE_PREFIX in existing:
-            analysis = re.sub(r'<!-- Crashfix-Cause-Issue-v1:[0-9a-f]{64} -->\n', '', analysis)
-        return existing + ('\n\n' if existing else '') + ANALYSIS_START + '\n' + analysis + '\n' + ANALYSIS_END
-    if starts != 1 or ends != 1 or existing.index(ANALYSIS_END) < existing.index(ANALYSIS_START):
-        raise PublicationError('Ambiguous managed cause analysis block')
-    start = existing.index(ANALYSIS_START) + len(ANALYSIS_START)
-    end = existing.index(ANALYSIS_END)
-    previous = existing[start:end].strip('\n')
-    links = '\n\n## 관련 PR\n'
-    if links in previous and links not in analysis:
-        analysis += links + previous.split(links, 1)[1]
-    return existing[:start] + '\n' + analysis + '\n' + existing[end:]
+def _pull(github, pr, branch, head):
+    if (pr.get('draft') is not False or pr.get('user', {}).get('login') != github.bot_login
+            or pr.get('base', {}).get('ref') != 'develop'
+            or pr.get('head', {}).get('ref') != branch or pr.get('head', {}).get('sha') != head
+            or pr.get('head', {}).get('repo', {}).get('full_name') != github.repository):
+        raise PublicationError('Existing PR does not match the verified bot publication')
+    return _descriptor(github, {'number': pr.get('number'), 'url': pr.get('html_url')}, 'pull')
 
 
-def _details(summary, text):
-    return '<details>\n<summary>' + summary + '</summary>\n\n' + text + '\n\n</details>'
-
-
-def _issue_context(alert, run_url, crashlytics_url):
-    version = _public(getattr(alert, 'app_version', '미상')).replace('\n', ' ').replace('\r', ' ')
-    return ('\n\n앱 버전: `' + version
-            + '` · [Crashlytics](' + _crash_url(alert, crashlytics_url)
-            + ') · [분석 실행](' + _run_url(run_url) + ')\n\n'
-            + _details('이벤트 식별 정보', 'Firebase app ID: `' + alert.app_id
-                       + '`\n\nNative issue ID: `' + alert.issue_id + '`'))
-
-
-def _publish_issue_text(github, alert, title, analysis, crashlytics_url):
-    existing = _find_issue(github, alert, crashlytics_url)
-    body = _managed_body(existing.get('body') or '' if existing else '', analysis)
-    _native_body(alert, body, crashlytics_url)
-    if len(body) > 60_000:
-        raise PublicationError('Cause analysis exceeds GitHub body limit')
-    if existing is None:
-        record = github.rest('POST', _base(github) + '/issues', {'title': title, 'body': body, 'labels': ['bug']})
-    else:
-        record = existing
-        if body != (existing.get('body') or ''):
-            record = github.rest('PATCH', _base(github) + '/issues/' + str(existing['number']), {'body': body})
-    descriptor = {'number': record.get('number'), 'url': record.get('html_url')}
-    _issue_record(github, alert, descriptor, record, crashlytics_url=crashlytics_url)
-    labels = {x.get('name') if isinstance(x, dict) else x for x in record.get('labels', [])}
-    if 'bug' not in labels:
-        github.rest('POST', _base(github) + '/issues/' + str(record['number']) + '/labels', {'labels': ['bug']})
-    return descriptor
-
-
-def publish_issue(github, alert, proposal, run_url, *, crashlytics_url):
-    """Publish completed analysis independently of the untrusted patch draft."""
-    validate_analysis(proposal)
-    crashlytics_url = _crash_url(alert, crashlytics_url)
-    title = _public(proposal['title']).replace('\n', ' ').replace('\r', ' ')[:200]
-    bullets = lambda items: '\n'.join('- ' + _public(x) for x in items)
-    summary, _, evidence = _public(proposal['cause']).strip().partition('\n\n')
-    details = evidence.strip()
-    if proposal['uncertainties']:
-        details += ('\n\n' if details else '') + '### 미확인 사항\n' + bullets(proposal['uncertainties'])
-    analysis = (issue_marker(alert) + '\n\n## 현상과 원인\n' + summary
-                + '\n\n## 해결 방향\n' + _public(proposal['solution']))
-    if details:
-        analysis += '\n\n' + _details('분석 근거·미확인 사항', details)
-    analysis += _issue_context(alert, run_url, crashlytics_url)
-    return _publish_issue_text(github, alert, title, analysis, crashlytics_url)
-
-
-def _related_issue(issue):
-    return '\n\n관련 원인 이슈: [#' + str(issue['number']) + '](' + issue['url'] + ')'
-
-
-def _text(alert, proposal, run_url, crashlytics_url, issue):
-    title = _public(proposal['title']).replace('\n', ' ').replace('\r', ' ')[:200]
-    crash = _crash_url(alert, crashlytics_url)
-    bullets = lambda items: '\n'.join('- ' + _public(x) for x in items)
-    body = ('## 변경 사항\n' + _public(proposal['solution'])
-            + '\n\n## 보존 동작\n' + bullets(proposal['preserved_behaviors'])
-            + '\n\n## 검증\n아래는 추가한 테스트 범위이며 실행 결과가 아닙니다.\n\n'
-            + _details('테스트 범위 및 파일',
-                       bullets(f"`{x['path']}`: {x['behavior']}" for x in proposal['regression_tests']))
-            + _related_issue(issue)
-            + '\n\n[분석 실행](' + _run_url(run_url) + ') · [Crashlytics](' + crash + ')')
-    if len(body) > 60_000:
+def _body(alert, proposal, base_sha, proof, run_url, crashlytics_url):
+    text = ('## 변경 사항\n' + _public(proposal['solution'])
+            + '\n\n## 독립 검증\n- 기준: `production` / `' + base_sha + '`\n'
+            + '\n'.join('- [x] ' + check for check in proof['passedChecks'])
+            + '\n\n## 미검증 범위\n'
+            + '\n'.join('- ' + check for check in proof['unverifiedChecks'])
+            + '\n\n`develop`과의 통합은 이 PR의 CI에서 확인합니다. 자동 병합하지 않습니다.'
+            + '\n\n[분석 실행](' + _run_url(run_url) + ') · [Crashlytics](' + _crash_url(alert, crashlytics_url) + ')')
+    if len(text) > 60_000:
         raise PublicationError('Publication explanation exceeds GitHub body limit')
-    return _without_closing_commands(title), _without_closing_commands(body)
+    return _without_closing_commands(text)
 
 
-def _finish(github, alert, branch, sha, metadata):
-    base = _base(github)
-    owner = github.repository.split('/')[0]
-    result = {}
-    for target in TARGETS:
-        query = f'?state=all&head={quote(owner + ":" + branch, safe="")}&base={target}&per_page=100'
-        prs = github.rest('GET', base + '/pulls' + query)
-        if len(prs) >= 100:
-            raise PublicationError('Ambiguous paginated publication PR history')
-        matching = [p for p in prs if p.get('head', {}).get('ref') == branch and p.get('base', {}).get('ref') == target and p.get('head', {}).get('repo', {}).get('full_name') == github.repository]
-        if matching:
-            if len(matching) != 1:
-                raise PublicationError('Ambiguous existing publication PRs')
-            pr = matching[0]
-            if pr.get('head', {}).get('sha') != sha or pr.get('user', {}).get('login') != github.bot_login:
-                raise PublicationError('Existing PR is not the recorded bot publication')
-        else:
-            pr = github.rest('POST', base + '/pulls', {'title': metadata['title'], 'body': metadata['body'], 'head': branch, 'base': target, 'draft': False, 'maintainer_can_modify': False})
-        result[target] = _descriptor(github, {'number': pr['number'], 'url': pr['html_url']}, 'pull')
-    return {'branch': branch, 'head_sha': sha, 'issue': metadata['issue'], 'pull_requests': result}
-
-
-def _note_ref(alert):
-    if not re.fullmatch(r'[0-9a-f]{64}', alert.identity):
-        raise PublicationError('Invalid publication identity')
-    return 'refs/notes/crashlytics-autofix/' + alert.identity
-
-
-def _commit_message(metadata):
-    return metadata['title'] + '\n\nRefs #' + str(metadata['issue']['number'])
-
-
-def _validate_metadata(github, alert, commit, metadata, *, legacy=False):
-    fields = {'identity', 'title', 'body', 'production_sha'}
-    if not legacy:
-        fields.add('issue')
-    try:
-        if not isinstance(metadata, dict) or set(metadata) != fields or metadata['identity'] != alert.identity:
-            raise ValueError()
-        if not all(isinstance(metadata[k], str) and metadata[k] for k in fields - {'issue'}):
-            raise ValueError()
-        if not re.fullmatch(r'[0-9a-f]{40}', metadata['production_sha']):
-            raise ValueError()
-        if [p['sha'] for p in commit['parents']] != [metadata['production_sha']]:
-            raise ValueError()
-        if _public(metadata['title']) != metadata['title'] or _public(metadata['body']) != metadata['body']:
-            raise ValueError()
-        if not legacy:
-            _descriptor(github, metadata['issue'], 'issues')
-            if _related_issue(metadata['issue']) not in metadata['body']:
-                raise ValueError()
-    except (ValueError, TypeError, KeyError):
-        raise PublicationError('Publication has invalid recovery metadata') from None
-
-
-def _read_checkpoint(github, alert):
-    base, name = _base(github), _note_ref(alert)
-    refs = github.rest('GET', base + '/git/matching-refs/' + name.removeprefix('refs/'))
-    matching = [ref for ref in refs if ref.get('ref') == name]
-    if not matching:
-        return None
-    try:
-        if len(matching) != 1 or matching[0]['object']['type'] != 'commit':
-            raise ValueError()
-        note_sha = matching[0]['object']['sha']
-        if not re.fullmatch(r'[0-9a-f]{40}', note_sha):
-            raise ValueError()
-        note = github.rest('GET', base + '/commits/' + note_sha)
-        if not is_bot_commit(note, github.bot_login):
-            raise PublicationError('Publication checkpoint is not bot-owned')
-        tree = github.rest('GET', base + '/git/trees/' + note['commit']['tree']['sha'])
-        if tree.get('truncated') or len(tree['tree']) != 1:
-            raise ValueError()
-        entry = tree['tree'][0]
-        sha = entry['path']
-        if entry['type'] != 'blob' or entry['mode'] != '100644' or not re.fullmatch(r'[0-9a-f]{40}', sha):
-            raise ValueError()
-        # The note also retains its application commit as a parent, so a crash
-        # before branch creation cannot leave the application object unreachable.
-        if [p['sha'] for p in note['parents']] != [sha]:
-            raise ValueError()
-        blob = github.rest('GET', base + '/git/blobs/' + entry['sha'])
-        if blob['encoding'] != 'base64':
-            raise ValueError()
-        metadata = json.loads(base64.b64decode(''.join(blob['content'].split()), validate=True).decode('utf-8'))
-        commit = github.rest('GET', base + '/commits/' + sha)
-        if not is_bot_commit(commit, github.bot_login):
-            raise PublicationError('Publication branch is not bot-owned; refusing overwrite')
-        _validate_metadata(github, alert, commit, metadata)
-        if ('\n' in metadata['title'] or '\r' in metadata['title'] or len(metadata['title']) > 200
-                or len(metadata['body']) > 60_000
-                or commit['commit']['message'] != _commit_message(metadata)):
-            raise ValueError()
-    except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error):
-        raise PublicationError('Publication checkpoint has invalid recovery metadata') from None
-    return _branch(alert), sha, metadata, False
-
-
-def _read_publication(github, alert):
+def publish(github, alert, proposal, base_sha, proof, run_url, *, crashlytics_url):
+    validate_proposal(proposal)
+    files = _verified_files(proposal, base_sha, proof)
+    body = _body(alert, proposal, base_sha, proof, run_url, crashlytics_url)
+    title = _without_closing_commands(_public(proposal['title']).replace('\n', ' ').replace('\r', ' ')[:200])
+    root = _base(github)
     branch = _branch(alert)
-    base = _base(github)
-    ref = _get_optional(github, base + '/git/ref/heads/' + branch)
-    checkpoint = _read_checkpoint(github, alert)
-    if checkpoint is not None:
-        if ref is not None and ref['object']['sha'] != checkpoint[1]:
-            raise PublicationError('Publication branch differs from immutable checkpoint; refusing overwrite')
-        return checkpoint
-    if ref is None:
-        return None
-    sha = ref['object']['sha']
-    commit = github.rest('GET', base + '/commits/' + sha)
-    if not is_bot_commit(commit, github.bot_login):
-        raise PublicationError('Publication branch is not bot-owned; refusing overwrite')
-    lines = commit.get('commit', {}).get('message', '').splitlines()
-    records = [(prefix, x[len(prefix):]) for x in lines for prefix in (MARKER, CURRENT_MARKER) if x.startswith(prefix)]
-    try:
-        if len(records) != 1:
-            raise ValueError()
-        prefix, payload = records[0]
-        metadata = json.loads(payload)
-        _validate_metadata(github, alert, commit, metadata, legacy=prefix == MARKER)
-    except (ValueError, TypeError, KeyError):
-        raise PublicationError('Publication branch has invalid recovery metadata') from None
-    return branch, sha, metadata, prefix == MARKER
+    path = root + '/git/ref/heads/' + branch
+    query = root + '/pulls?state=all&head=' + quote(github.repository.split('/')[0] + ':' + branch, safe='')
+    pulls = github.rest('GET', query + '&base=develop&per_page=100')
+    if not isinstance(pulls, list) or len(pulls) > 1:
+        raise PublicationError('Ambiguous publication history')
+    if github.rest('GET', root + '/git/ref/heads/production')['object']['sha'] != base_sha:
+        raise PublicationError('Production advanced since independent verification')
 
+    parent = github.rest('GET', root + '/git/commits/' + base_sha)
+    tree_sha = parent['tree']['sha']
+    tree = github.rest('GET', root + '/git/trees/' + tree_sha + '?recursive=1')
+    if tree.get('truncated') is not False:
+        raise PublicationError('Cannot validate truncated production source tree')
+    entries = {item['path']: item for item in tree['tree']}
+    changes = []
+    for item in files:
+        name = item['path']
+        parts = validate_path(name).parts
+        for index in range(1, len(parts)):
+            ancestor = entries.get('/'.join(parts[:index]))
+            if ancestor is not None and ancestor.get('type') != 'tree':
+                raise PublicationError('Unsafe patch ancestor')
+        old = entries.get(name)
+        if _is_test(name):
+            if old is not None:
+                raise PublicationError('Baseline tests are protected')
+        elif old is None or old.get('type') != 'blob' or old.get('mode') != '100644':
+            raise PublicationError('Fix must edit an existing regular source file')
+        content = item['content'].encode()
+        oid = hashlib.sha1(f'blob {len(content)}\0'.encode() + content).hexdigest()
+        if old is not None and old['sha'] == oid:
+            raise PublicationError('Patch contains unchanged file')
+        changes.append({'path': name, 'mode': '100644', 'type': 'blob', 'content': item['content'], 'oid': oid})
 
-def _link_issue_prs(github, alert, issue, pull_requests):
-    record = validate_issue(github, alert, issue)
-    body = record['body']
-    if body.count(ANALYSIS_START) != 1 or body.count(ANALYSIS_END) != 1:
-        raise PublicationError('Missing managed cause analysis block for recovered PR links')
-    start = body.index(ANALYSIS_START) + len(ANALYSIS_START)
-    end = body.index(ANALYSIS_END)
-    analysis = body[start:end].strip('\n').split('\n\n## 관련 PR\n', 1)[0]
-    analysis += '\n\n## 관련 PR\n' + '\n'.join(
-        '- ' + target + ': [#' + str(pr['number']) + '](' + pr['url'] + ')' for target, pr in pull_requests.items())
-    updated = body[:start] + '\n' + analysis + '\n' + body[end:]
-    if len(updated) > 60_000:
-        raise PublicationError('Recovered cause issue exceeds GitHub body limit')
-    if updated != body:
-        github.rest('PATCH', _base(github) + '/issues/' + str(issue['number']), {'body': updated})
+    def existing_head(ref):
+        sha = ref['object']['sha']
+        if not SHA.fullmatch(sha):
+            raise PublicationError('Invalid existing head')
+        commit = github.rest('GET', root + '/commits/' + sha)
+        if (not is_bot_commit(commit, github.bot_login)
+                or [p['sha'] for p in commit['parents']] != [base_sha]):
+            raise PublicationError('Existing branch does not match the verified bot publication')
+        head_tree = github.rest('GET', root + '/git/trees/' + commit['commit']['tree']['sha'] + '?recursive=1')
+        def blobs(items):
+            return {x['path']: (x['type'], x['mode'], x['sha']) for x in items if x['type'] != 'tree'}
+        expected = blobs(tree['tree'])
+        expected.update({x['path']: ('blob', '100644', x['oid']) for x in changes})
+        if head_tree.get('truncated') is not False or blobs(head_tree['tree']) != expected:
+            raise PublicationError('Existing branch does not match the verified manifest')
+        return sha
 
-
-def _ensure_branch(github, branch, sha):
-    path = _base(github) + '/git/ref/heads/' + branch
     ref = _get_optional(github, path)
-    if ref is None:
+    if ref is None and pulls:
+        raise PublicationError('Existing PR lost its verified branch')
+    if ref is not None:
+        head = existing_head(ref)
+    else:
+        patch = [{key: x[key] for key in ('path', 'mode', 'type', 'content')} for x in changes]
+        new_tree = github.rest('POST', root + '/git/trees', {'base_tree': tree_sha, 'tree': patch})['sha']
+        head = github.rest('POST', root + '/git/commits', {
+            'message': 'fix: Crashlytics ' + alert.issue_id + ' 오류 수정',
+            'tree': new_tree, 'parents': [base_sha],
+        })['sha']
+        if not SHA.fullmatch(head):
+            raise PublicationError('Invalid publisher commit')
         try:
-            github.rest('POST', _base(github) + '/git/refs', {'ref': 'refs/heads/' + branch, 'sha': sha})
-            return
+            github.rest('POST', root + '/git/refs', {'ref': 'refs/heads/' + branch, 'sha': head})
         except Exception as error:
             if getattr(error, 'status', None) not in (409, 422):
                 raise
-            ref = _get_optional(github, path)
-            if ref is None:
-                raise
-    if ref['object']['sha'] != sha:
-        raise PublicationError('Publication branch differs from immutable checkpoint; refusing overwrite')
+            head = existing_head(github.rest('GET', path))
 
-
-def _resume(github, alert, run_url, record, expected_issue=None):
-    branch, sha, metadata, legacy = record
-    if legacy:
-        # Read the actual stored analysis, not an invented proposal or a new
-        # paid model round. The existing commit and PR bodies stay immutable.
-        urls = _firebase_urls(metadata['body'])
-        if len(urls) != 1:
-            raise PublicationError('Persisted analysis has no unambiguous Firebase issue URL')
-        crash = _crash_url(alert, next(iter(urls)))
-        analysis = issue_marker(alert) + '\n\n' + metadata['body'] + _issue_context(alert, run_url, crash)
-        issue = _publish_issue_text(github, alert, metadata['title'], analysis, crash)
-        metadata = dict(metadata, issue=issue, body=metadata['body'] + _related_issue(issue))
+    if pulls:
+        pull = pulls[0]
     else:
-        issue = metadata['issue']
-    validate_issue(github, alert, issue)
-    if expected_issue is not None and issue != expected_issue:
-        raise PublicationError('Publication records a different cause issue')
-    _ensure_branch(github, branch, sha)
-    result = _finish(github, alert, branch, sha, metadata)
-    if legacy:
-        _link_issue_prs(github, alert, issue, result['pull_requests'])
-    return result
-
-
-def resume_publication(github, alert, run_url):
-    _run_url(run_url)
-    record = _read_publication(github, alert)
-    return None if record is None else _resume(github, alert, run_url, record)
-
-
-def publish(github, alert, proposal, production_sha, run_url, *, crashlytics_url, issue):
-    validated = validate_issue(github, alert, issue)
-    _issue_record(github, alert, issue, validated, crashlytics_url=_crash_url(alert, crashlytics_url))
-    _run_url(run_url)
-    record = _read_publication(github, alert)
-    if record is not None:
-        return _resume(github, alert, run_url, record, expected_issue=issue)
-    validate_proposal(proposal)
-    if not re.fullmatch(r'[0-9a-f]{40}', production_sha):
-        raise PublicationError('Invalid production parent SHA')
-    title, body = _text(alert, proposal, run_url, crashlytics_url, issue)
-    base = _base(github)
-    parent = github.rest('GET', base + '/git/commits/' + production_sha)
-    tree_sha = parent['tree']['sha']
-    tree = github.rest('GET', base + '/git/trees/' + tree_sha + '?recursive=1')
-    if tree.get('truncated'):
-        raise PublicationError('Cannot validate truncated production source tree')
-    entries = {x['path']: x for x in tree['tree']}
-    changes = []
-    for item in proposal['files']:
-        path = item['path']
-        parts = validate_path(path).parts
-        for n in range(1, len(parts)):
-            ancestor = entries.get('/'.join(parts[:n]))
-            if ancestor and ancestor.get('type') != 'tree':
-                raise PublicationError('Unsafe patch ancestor')
-        old = entries.get(path)
-        is_test = _is_test(path)
-        if old is None and not is_test:
-            raise PublicationError('Production file does not exist')
-        if old and (old.get('type') != 'blob' or old.get('mode') not in ('100644', '100755')):
-            raise PublicationError('Unsafe patch target')
-        content = item['content'].encode()
-        digest = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest()
-        if old and old['sha'] == digest:
-            raise PublicationError('Patch contains unchanged file')
-        changes.append({'path': path, 'mode': old['mode'] if old else '100644', 'type': 'blob', 'content': item['content']})
-    # Validate every target before the first Git data write; the tree is one atomic patch.
-    newtree = github.rest('POST', base + '/git/trees', {'base_tree': tree_sha, 'tree': changes})
-    metadata = {'identity': alert.identity, 'title': title, 'body': body, 'production_sha': production_sha, 'issue': dict(issue)}
-    commit = github.rest('POST', base + '/git/commits', {'message': _commit_message(metadata), 'tree': newtree['sha'], 'parents': [production_sha]})
-    # A native note, not application source or a commit-message payload. The
-    # immutable per-alert ref is durable before the application branch is visible.
-    notes_tree = github.rest('POST', base + '/git/trees', {'tree': [
-        {'path': commit['sha'], 'mode': '100644', 'type': 'blob',
-         'content': json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))},
-    ]})
-    note = github.rest('POST', base + '/git/commits', {
-        'message': 'Record crash fix recovery', 'tree': notes_tree['sha'], 'parents': [commit['sha']],
-    })
-    try:
-        github.rest('POST', base + '/git/refs', {'ref': _note_ref(alert), 'sha': note['sha']})
-    except Exception as error:
-        if getattr(error, 'status', None) not in (409, 422):
-            raise
-        # A concurrent invocation may have won. Validate and reuse that record;
-        # neither its checkpoint nor any existing branch is ever force-updated.
-        record = _read_publication(github, alert)
-        if record is None:
-            raise
-        return _resume(github, alert, run_url, record, expected_issue=issue)
-    return _resume(github, alert, run_url, _read_publication(github, alert), expected_issue=issue)
+        if github.rest('GET', root + '/git/ref/heads/production')['object']['sha'] != base_sha:
+            raise PublicationError('Production advanced before PR creation')
+        try:
+            pull = github.rest('POST', root + '/pulls', {
+                'title': title, 'body': body, 'head': branch, 'base': 'develop',
+                'draft': False, 'maintainer_can_modify': False,
+            })
+        except Exception as error:
+            if getattr(error, 'status', None) not in (409, 422):
+                raise
+            raced = github.rest('GET', query + '&base=develop&per_page=100')
+            if len(raced) != 1:
+                raise
+            pull = raced[0]
+    return {'branch': branch, 'head_sha': head, 'base_sha': base_sha,
+            'manifest_sha256': proof['manifestSha256'], 'pull_requests': {'develop': _pull(github, pull, branch, head)}}

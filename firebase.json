@@ -1,1 +1,27 @@
-{"functions":[{"source":".","codebase":"crashlytics-issues","runtime":"python313","ignore":[".git",".github",".venv","venv","tests","**/__pycache__/**",".pytest_cache",".env*","gha-creds-*.json","TROUBLESHOOTING.md","requirements-test*","requirements-avd*","*.in"]}]}
+{
+  "functions": [
+    {
+      "source": ".",
+      "codebase": "crashlytics-issues",
+      "runtime": "python313",
+      "ignore": [
+        ".git",
+        ".github",
+        ".venv",
+        "venv",
+        "tests",
+        "verify",
+        "_crashlytics-harness",
+        "**/__pycache__/**",
+        ".pytest_cache",
+        ".env*",
+        "gha-creds-*.json",
+        "google-services.json",
+        "TROUBLESHOOTING.md",
+        "requirements-test*",
+        "requirements-avd*",
+        "*.in"
+      ]
+    }
+  ]
+}

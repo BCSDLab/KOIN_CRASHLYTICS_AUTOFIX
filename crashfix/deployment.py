@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 
 from .config import APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID, load_settings
-from .github import GitHub, app_client
+from .github import app_client
+from .forwarding import harness_origin, preflight as forwarding_preflight
 
 
 def prepare() -> None:
@@ -22,6 +22,7 @@ def prepare() -> None:
         "AUTOFIX_GITHUB_REPOSITORY": APP_REPOSITORY,
         "CRASHLYTICS_AUTOMATION_REPOSITORY": AUTOMATION_REPOSITORY,
         "CRASHLYTICS_BUNDLE_ID": BUNDLE_ID,
+        "AUTOFIX_HARNESS_ORIGIN": harness_origin(),
     }
     Path(f".env.{settings.project_id}").write_text(
         "".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8",
@@ -35,11 +36,9 @@ def preflight() -> None:
     import google.auth
     from google.auth.transport.requests import AuthorizedSession
     settings = load_settings()
-    app = app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write", "issues": "write"})
+    app = app_client(settings, APP_REPOSITORY, {"contents": "write", "pull_requests": "write"})
     for branch in ("production", "develop"):
         app.rest("GET", f"/repos/{APP_REPOSITORY}/git/ref/heads/{branch}")
-    automation = app_client(settings, AUTOMATION_REPOSITORY, {"actions": "write"})
-    automation.rest("GET", f"/repos/{AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml")
     credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     session = AuthorizedSession(credentials)
     response = session.post(
@@ -50,43 +49,17 @@ def preflight() -> None:
     )
     if response.status_code != 200:
         raise RuntimeError(f"Cloud Logging read preflight failed (HTTP {response.status_code})")
-    print("GitHub repository access, workflow dispatch scope and Cloud Logging read permission verified")
+    print("Android repository access and Cloud Logging read permission verified")
     print("Crashlytics log entries available:", bool(response.json().get("entries")))
-    project_number = settings.app_id.split(":")[1]
-    releases = session.get(
-        f"https://firebaseappdistribution.googleapis.com/v1/projects/{project_number}/apps/{settings.app_id}/releases",
-        params={"pageSize": 1}, timeout=30,
-    )
-    if releases.status_code != 200:
-        raise RuntimeError(f"Original APK read preflight failed (HTTP {releases.status_code})")
-    print("App Distribution original binary read permission verified")
-
-
-def retire_workflows() -> None:
-    client = GitHub(AUTOMATION_REPOSITORY, os.environ["GH_TOKEN"], "github-actions[bot]")
-    root = f"/repos/{AUTOMATION_REPOSITORY}/actions"
-    old = {"investigate.yml", "control-crash-queues.yml", "verify-state-access.yml"}
-    for page in range(1, 11):
-        workflows = client.rest("GET", f"{root}/workflows?per_page=100&page={page}")["workflows"]
-        for workflow in workflows:
-            if workflow["path"].rsplit("/", 1)[-1] not in old:
-                continue
-            if workflow["state"] == "active":
-                client.rest("PUT", f"{root}/workflows/{workflow['id']}/disable")
-            for status in ("queued", "in_progress", "waiting", "pending"):
-                runs = client.rest("GET", f"{root}/workflows/{workflow['id']}/runs?status={status}&per_page=100")
-                for run in runs["workflow_runs"]:
-                    client.rest("POST", f"{root}/runs/{run['id']}/cancel")
-        if len(workflows) < 100:
-            return
-    raise RuntimeError("Workflow inventory exceeded pagination limit")
+    forwarding_preflight(settings)
+    print("Shared harness capture, pinned workflow and develop PR policy verified")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("prepare", "preflight", "retire-workflows"))
+    parser.add_argument("operation", choices=("prepare", "preflight"))
     operation = parser.parse_args().operation
-    {"prepare": prepare, "preflight": preflight, "retire-workflows": retire_workflows}[operation]()
+    {"prepare": prepare, "preflight": preflight}[operation]()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from crashfix.github import GitHub, GitHubError
+from crashfix.github import GitHub
 from crashfix.models import Alert
 
 
@@ -45,15 +45,10 @@ def test_real_firebase_payload_dispatches_only_its_configured_app(
     calls = []
     settings = SimpleNamespace(app_id="1:123:android:abc")
     monkeypatch.setattr(main, "load_settings", lambda: settings)
-    monkeypatch.setattr(main, "app_client", lambda *args: SimpleNamespace(
-        rest=lambda method, path, body: calls.append((method, path, body))))
+    monkeypatch.setattr(main, "forward_alert", calls.append)
     handler = getattr(main, handler_name)
     handler(native_event(alert_type, settings.app_id))
-    method, path, body = calls[0]
-    assert method == "POST"
-    assert path == f"/repos/{main.AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml/dispatches"
-    assert body["ref"] == "main"
-    alert = Alert.from_input(body["inputs"]["alert"])
+    alert = calls[0]
     assert alert.issue_id == "issue" and alert.alert_id == "delivery-1"
     assert alert.app_id == settings.app_id and alert.app_version == "5.2.5"
     assert alert.title == "Crash" and alert.subtitle == "" and alert.kind == kind
@@ -72,9 +67,9 @@ def test_native_alert_deployment_preserves_secret_and_retry(handler_name, alert_
     spec = manifest_to_spec_dict(ManifestStack(
         endpoints={handler_name: handler.__firebase_endpoint__}))
     endpoint = spec["endpoints"][handler_name]
-    assert isinstance(main._GITHUB_KEY, SecretParam)
+    assert isinstance(main._FORWARD_SECRET, SecretParam)
     assert endpoint["secretEnvironmentVariables"] == [
-        {"key": "CRASHLYTICS_GITHUB_APP_PRIVATE_KEY"}]
+        {"key": "CRASHLYTICS_FORWARD_SECRET"}]
     assert endpoint["eventTrigger"]["retry"] is True
     filters = {"alerttype": alert_type}
     if main._TRIGGER["app_id"] is not None:
@@ -85,13 +80,14 @@ def test_native_alert_deployment_preserves_secret_and_retry(handler_name, alert_
 def test_dispatch_failure_is_not_reported_as_delivery(monkeypatch, capsys):
     import main
     monkeypatch.setattr(main, "load_settings", lambda: SimpleNamespace(app_id="app"))
+    from crashfix.forwarding import ForwardingError
     def fail(*_args):
-        raise GitHubError(403, "installation token")
-    monkeypatch.setattr(main, "app_client", fail)
+        raise ForwardingError("Shared harness refused the request (HTTP 403)")
+    monkeypatch.setattr(main, "forward_alert", fail)
     event = native_event("crashlytics.newFatalIssue", "app")
-    with pytest.raises(GitHubError):
+    with pytest.raises(ForwardingError):
         main.crashlyticsNewFatal(event)
-    assert "Dispatched" not in capsys.readouterr().out
+    assert "Forwarded" not in capsys.readouterr().out
 
 
 def test_github_client_cannot_merge_or_cross_repository():

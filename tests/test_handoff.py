@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from crashfix import handoff, runner
-from test_runner import ALERT, SETTINGS, GitHub, Logging, Model, RUN, PARENT
+from test_runner import ALERT, SETTINGS, GitHub, Logging, Model, PARENT
 
 
 @pytest.fixture
@@ -23,9 +23,9 @@ def test_collected_occurrence_can_be_consumed_without_second_logging_read(tmp_pa
     assert b"occurrence" not in path.read_bytes() and b"private-token" not in path.read_bytes()
     recovered = handoff.validate_evidence(handoff.unseal(path, purpose="evidence"), ALERT)
     logging_reads_after_collection = logging.calls
-    result = runner.run(ALERT, SETTINGS, github=github, model_session=model, run_url=RUN, evidence=recovered)
-    assert set(result["pull_requests"]) == {"production", "develop"}
-    assert logging.calls == logging_reads_after_collection and len(model.requests) == 1
+    candidate = runner.prepare_candidate(ALERT, SETTINGS, github=github, model_session=model, evidence=recovered)
+    assert candidate["base_sha"] == PARENT and candidate["proposal"]["files"] == model.files
+    assert logging.calls == logging_reads_after_collection and len(model.requests) == 2
     supplied = json.loads(model.requests[0]["input"][0]["content"])
     assert supplied["event"]["eventId"] == "occurrence"
     assert supplied["event"]["name"] == bundle["event"]["name"]
