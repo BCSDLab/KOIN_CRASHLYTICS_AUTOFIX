@@ -19,6 +19,7 @@ _CLASS = re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})+", re.ASCII)
 _BASELINE_CLASS = re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})*", re.ASCII)
 _EXCLUSIONS = {"original-apk-avd-replay", "full-android-build"}
 _NO_BASELINE = "no-existing-behavior-tests:"
+_BUDGET = json.loads(Path(__file__).with_name("verification-budget.json").read_text(encoding="utf-8"))
 
 
 def manifest_digest(manifest):
@@ -115,9 +116,14 @@ def main():
     if os.environ.get("GITHUB_OUTPUT"):
         regression_modules = {patch_module(test["path"]) for test in request["regression_tests"]}
         changed_modules = {patch_module(item["path"]) for item in request["manifest"]}
-        # Two 5-minute tests and two 15-second cleanups per pair, plus static build and setup.
-        pairs = len(regression_modules) + len(changed_modules)
-        minutes = 15 + (21 * pairs + 1) // 2
+        cleanup = _BUDGET["cleanup_seconds"]
+        seconds = (
+            2 * len(regression_modules) * (_BUDGET["regression_seconds"] + cleanup)
+            + 2 * len(changed_modules) * (_BUDGET["baseline_seconds"] + cleanup)
+            + _BUDGET["build_seconds"] + cleanup + _BUDGET["verification_overhead_seconds"]
+        )
+        # Reserve 25 minutes of the hosted job's six-hour limit for steps outside verification.
+        minutes = min((seconds + 59) // 60, _BUDGET["verification_max_minutes"])
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             stream.write(f"base={request['baseSha']}\nverification_minutes={minutes}\n")
     return 0

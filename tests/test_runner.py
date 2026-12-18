@@ -210,14 +210,14 @@ def test_verification_requires_immutable_source_and_all_required_checks(tmp_path
         verified_candidate(value, runner.APP_REPOSITORY, path)
 
 
-@pytest.mark.parametrize("pairs,minutes", [(2, "36"), (31, "341")])
-def test_prepared_verification_budget_includes_each_module_and_cleanup(tmp_path, monkeypatch, pairs, minutes):
+@pytest.mark.parametrize("regression_modules,minutes", [(1, "47"), (5, "191"), (15, "335")])
+def test_prepared_verification_budget_includes_each_module_and_cleanup(tmp_path, monkeypatch, regression_modules, minutes):
     value = proposal()
-    if pairs > 2:
+    if regression_modules > 1:
         template = value["files"][1]["content"]
         value["files"][1:] = [
             {"path": f"feature/mod{index}/src/test/java/example/CounterTest.kt", "content": template}
-            for index in range(15)
+            for index in range(regression_modules)
         ]
         value["regression_tests"] = [{"path": item["path"], "behavior": "Retains callback behavior"}
                                      for item in value["files"][1:]]

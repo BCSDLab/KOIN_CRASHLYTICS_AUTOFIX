@@ -21,6 +21,7 @@ const childEnv = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: 
 const gitEnv = { ...childEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1' };
 const JUNIT_TEST = /@(?:[A-Za-z_$][\w$]*\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory)\b/;
 const DOC_SYMLINK = /^(?:AGENTS\.md|GEMINI\.md|\.(?:claude|codex)\/skills\/[A-Za-z0-9_-]+)$/;
+const budget = JSON.parse(readFileSync(new URL('../crashfix/verification-budget.json', import.meta.url), 'utf8'));
 function command(program, args, options = {}) {
   const result = spawnSync(program, args, { env: childEnv, timeout: 30_000, maxBuffer: 32 * 1024 * 1024, ...options });
   if (result.error || result.signal) throw new Error('Verification tool unavailable or timed out');
@@ -264,7 +265,10 @@ allprojects { p ->
   p.layout.buildDirectory.set(new File('/work/build', p.path.replace(':', '_')))
   p.tasks.withType(Test).configureEach {
     maxParallelForks = 1
-    if (baseline && gradle.startParameter.taskNames.contains(path)) {
+    if (!gradle.startParameter.taskNames.contains(path)) return
+    // The proof requires fresh test execution; keep the build cache for compilation.
+    outputs.upToDateWhen { false }
+    if (baseline) {
       def testPath = path
       afterSuite { suite, result ->
         if (suite.parent == null && result.resultType == TestResult.ResultType.SUCCESS && result.testCount == 0) {
@@ -337,6 +341,10 @@ function sdkMount(sdk) {
 }
 
 function docker(image, source, cache, output, control, tasks, { prepare = false, test = false, selectors = [], sdk } = {}) {
+  const baseline = test && !selectors.length;
+  const timeoutSeconds = prepare ? budget.prepare_seconds
+    : baseline ? budget.baseline_seconds
+    : test ? budget.regression_seconds : budget.build_seconds;
   const name = `koin-verify-${randomUUID()}`;
   const nonce = randomUUID();
   const script = `set -eu
@@ -384,6 +392,8 @@ exit "$status"`
     '--read-only',
     '--user=1000:1000',
     '--tmpfs=/tmp:rw,nosuid,nodev,size=1g',
+    // Room's SQLite JDBC driver extracts a native library during KSP.
+    '--tmpfs=/sqlite-native:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=32m',
     '--tmpfs=/work:rw,nosuid,nodev,uid=1000,gid=1000,size=5g',
     '--tmpfs=/out:rw,nosuid,nodev,uid=1000,gid=1000,size=32m',
     '--mount',
@@ -394,10 +404,10 @@ exit "$status"`
     `type=bind,src=${control},dst=/control,readonly`,
     '--env=HOME=/work/home',
     '--env=ANDROID_USER_HOME=/work/home/.android',
-    '--env=JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 -Duser.home=/work/home',
+    '--env=JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 -Duser.home=/work/home -Dorg.sqlite.tmpdir=/sqlite-native',
     '--env=GRADLE_USER_HOME=/work/gradle',
     '--env=CI=true',
-    ...(prepare ? ['--env=KOIN_VERIFY_PREPARE=1'] : test && !selectors.length ? ['--env=KOIN_VERIFY_BASELINE=1'] : []),
+    ...(prepare ? ['--env=KOIN_VERIFY_PREPARE=1'] : baseline ? ['--env=KOIN_VERIFY_BASELINE=1'] : []),
     ...sdkMount(sdk),
     '--entrypoint=/bin/sh',
     image,
@@ -409,7 +419,7 @@ exit "$status"`
     ...selectors.flatMap((className) => ['--tests', className]),
   ];
   try {
-    const result = command('docker', args, { timeout: test ? 300_000 : 600_000 });
+    const result = command('docker', args, { timeout: timeoutSeconds * 1_000 });
     let noBaselineTests = false;
     if (!prepare) {
       const text = result.stdout.toString('utf8');
@@ -438,7 +448,7 @@ exit "$status"`
     return { status: result.status, noBaselineTests };
   } finally {
     // A killed Docker client must not leave a candidate running after timeout.
-    command('docker', ['rm', '--force', name], { timeout: 15_000 });
+    command('docker', ['rm', '--force', name], { timeout: budget.cleanup_seconds * 1_000 });
   }
 }
 function toolchain(image, profile, sdk) {

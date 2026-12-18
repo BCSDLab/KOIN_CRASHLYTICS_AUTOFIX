@@ -279,7 +279,16 @@ test(
           preserved.replace('public class PreservedTest', 'class PreservedTest')],
         ['domain/src/testDebug/java/DefaultCases.java',
           'import org.junit.jupiter.api.Test; class UnqualifiedBaseline { @Test void runs() {} }'],
-        ['gradle.properties', 'org.gradle.configuration-cache=true\n'],
+        ['gradle.properties', 'org.gradle.configuration-cache=true\norg.gradle.caching=true\n'],
+        ['gradlew', `#!/bin/sh
+set -eu
+gradle "$@"
+# Seed a cached baseline report before the isolated verification runs.
+if [ "\${KOIN_VERIFY_PREPARE:-}" = 1 ]; then
+  gradle --no-daemon --no-configuration-cache --project-cache-dir /work/project-cache \\
+    --init-script /control/init.gradle :domain:test
+fi
+`],
       ],
       links: [['AGENTS.md', 'CLAUDE.md'], ['.claude/skills/commit', '../../.agents/skills/commit']],
       build: `${fixtureBuild}
