@@ -31,8 +31,10 @@ def dispatch_alert(event, kind: str) -> None:
         "subtitle": issue.subtitle, "kind": kind,
     })
     github = app_client(settings, AUTOMATION_REPOSITORY, {"actions": "write"})
-    github.rest("POST", f"/repos/{AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml/dispatches",
-                {"ref": "main", "inputs": {"alert": alert.to_json()}})
+    github.rest(
+        "POST", f"/repos/{AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml/dispatches",
+        {"ref": "main", "inputs": {"alert": alert.to_json()}},
+    )
     print(f"Dispatched Crashlytics issue {alert.issue_id} to GitHub Actions")
 
 

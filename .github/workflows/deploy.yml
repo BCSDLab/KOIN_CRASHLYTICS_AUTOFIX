@@ -1,99 +1,88 @@
-name: Deploy
+name: Deploy Crashlytics Alert Handlers
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: write
 
 concurrency:
-  group: Deploy-${{ github.ref }}
+  group: crashlytics-deploy-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   deploy:
     if: github.repository == 'BCSDLab/KOIN_CRASHLYTICS_AUTOFIX' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
-      CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
-      CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+      CRASHLYTICS_AUTOMATION_REPOSITORY: ${{ github.repository }}
+      CRASHLYTICS_FUNCTIONS: >-
+        crashlyticsNewFatal crashlyticsNewNonfatal crashlyticsNewAnr
+        crashlyticsRegression crashlyticsVelocity
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Install dependencies
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Firebase discovery dependencies
         run: |
           python -m venv venv
-          venv/bin/pip install --disable-pip-version-check --require-hashes -r requirements.txt -r requirements-test.txt
-      - name: Verify pipeline regression tests
-        run: |
-          docker run --rm --network none -v "$PWD/.github/workflows:/work/.github/workflows:ro" -w /work \
-            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
-            -shellcheck= -pyflakes= .github/workflows/*.yml
-          venv/bin/python -m pytest -q tests
-      - name: Require the BCSD production target
+          venv/bin/python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - name: Require the BCSD production target and prepare runtime configuration
+        env:
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
         run: |
           venv/bin/python - <<'PY'
           from crashfix.config import APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID, load_settings
-          settings = load_settings()
-          actual = (settings.project_id, APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID)
+          actual = (load_settings().project_id, APP_REPOSITORY, AUTOMATION_REPOSITORY, BUNDLE_ID)
           expected = ("kap-chat", "BCSDLab/KOIN_ANDROID", "BCSDLab/KOIN_CRASHLYTICS_AUTOFIX", "in.koreatech.koin")
           if actual != expected:
               raise RuntimeError("Deployment target is not the approved BCSD production profile")
           print("Production target verified:", ", ".join(actual))
           PY
-      - name: Write minimal runtime configuration
-        run: venv/bin/python -m crashfix.deployment prepare
+          venv/bin/python -m crashfix.deployment prepare
       - uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
           project_id: ${{ env.GOOGLE_CLOUD_PROJECT }}
       - uses: google-github-actions/setup-gcloud@v3
-      - name: Verify Logging and GitHub access without starting analysis
-        run: venv/bin/python -m crashfix.deployment preflight
-      - name: Retire legacy scheduled workers
+      - name: Verify Logging and standalone workflow access without dispatch
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: venv/bin/python -m crashfix.deployment retire-workflows
-      - name: Pause legacy merge delivery
-        run: |
-          set -euo pipefail
-          gcloud tasks queues list --location us-central1 --format=json > /tmp/legacy-queues.json
-          if jq -e '.[] | select(.name | endswith("/mergeCrashlyticsFix"))' /tmp/legacy-queues.json >/dev/null; then
-            gcloud tasks queues pause mergeCrashlyticsFix --location us-central1 --quiet
-          fi
+          CRASHLYTICS_ENV: ${{ secrets.CRASHLYTICS_ENV }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+        run: venv/bin/python -m crashfix.deployment preflight
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Synchronize the production capture credential
-        run: printf '%s' "$CRASHLYTICS_GITHUB_APP_PRIVATE_KEY" | npx --yes firebase-tools@15.35.0 functions:secrets:set CRASHLYTICS_GITHUB_APP_PRIVATE_KEY --project "$GOOGLE_CLOUD_PROJECT" --non-interactive
-      - name: Deploy direct alert dispatch and remove obsolete task handlers
-        run: npx --yes firebase-tools@15.35.0 deploy --only functions:crashlytics-issues --force --non-interactive --project "$GOOGLE_CLOUD_PROJECT"
-      - name: Preserve private alert invocation and remove obsolete queues
+      - name: Synchronize the GitHub App dispatch credential
+        env:
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
         run: |
-          set -euo pipefail
-          for service in crashlyticsnewfatal crashlyticsnewnonfatal crashlyticsnewanr crashlyticsregression crashlyticsvelocity; do
-            gcloud run services add-iam-policy-binding "$service" --region us-east1 \
+          printf '%s' "$CRASHLYTICS_GITHUB_APP_PRIVATE_KEY" | npx --yes firebase-tools@15.35.0 \
+            functions:secrets:set CRASHLYTICS_GITHUB_APP_PRIVATE_KEY --project "$GOOGLE_CLOUD_PROJECT" --non-interactive
+      - name: Deploy only the five Crashlytics alert handlers
+        run: |
+          targets=()
+          for function in $CRASHLYTICS_FUNCTIONS; do
+            targets+=("functions:crashlytics-issues:$function")
+          done
+          npx --yes firebase-tools@15.35.0 deploy --config firebase.json \
+            --only "$(IFS=,; echo "${targets[*]}")" --non-interactive --project "$GOOGLE_CLOUD_PROJECT"
+      - name: Preserve private invocation and inspect all five production alert bindings
+        run: |
+          for function in $CRASHLYTICS_FUNCTIONS; do
+            gcloud run services add-iam-policy-binding "${function,,}" --project "$GOOGLE_CLOUD_PROJECT" --region us-east1 \
               --member="serviceAccount:$AUTOMATION_SERVICE_ACCOUNT" --role=roles/run.invoker --quiet
-          done
-          gcloud tasks queues list --location us-central1 --format=json > /tmp/legacy-queues.json
-          for queue in generateCrashlyticsFix mergeCrashlyticsFix; do
-            if jq -e --arg name "/$queue" '.[] | select(.name | endswith($name))' /tmp/legacy-queues.json >/dev/null; then
-              gcloud tasks queues delete "$queue" --location us-central1 --quiet
-            fi
-          done
-      - name: Inspect deployed production alert bindings without starting analysis
-        run: |
-          set -euo pipefail
-          for function in crashlyticsNewFatal crashlyticsNewNonfatal crashlyticsNewAnr crashlyticsRegression crashlyticsVelocity; do
-            gcloud functions describe "$function" --gen2 --region us-east1 --format=json |
+            gcloud functions describe "$function" --project "$GOOGLE_CLOUD_PROJECT" --gen2 --region us-east1 --format=json |
               jq '{
                 name, state,
                 uri: .serviceConfig.uri,

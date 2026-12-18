@@ -45,15 +45,20 @@ def test_real_firebase_payload_dispatches_only_its_configured_app(
     calls = []
     settings = SimpleNamespace(app_id="1:123:android:abc")
     monkeypatch.setattr(main, "load_settings", lambda: settings)
-    monkeypatch.setattr(main, "app_client", lambda *args: SimpleNamespace(
-        rest=lambda method, path, body: calls.append((method, path, body))))
+    def client(actual, repository, permissions):
+        assert actual is settings
+        assert repository == "BCSDLab/KOIN_CRASHLYTICS_AUTOFIX"
+        assert permissions == {"actions": "write"}
+        return SimpleNamespace(rest=lambda *args: calls.append(args))
+
+    monkeypatch.setattr(main, "app_client", client)
     handler = getattr(main, handler_name)
     handler(native_event(alert_type, settings.app_id))
-    method, path, body = calls[0]
+    method, path, payload = calls[0]
     assert method == "POST"
-    assert path == f"/repos/{main.AUTOMATION_REPOSITORY}/actions/workflows/autofix.yml/dispatches"
-    assert body["ref"] == "main"
-    alert = Alert.from_input(body["inputs"]["alert"])
+    assert path == "/repos/BCSDLab/KOIN_CRASHLYTICS_AUTOFIX/actions/workflows/autofix.yml/dispatches"
+    assert payload == {"ref": "main", "inputs": {"alert": payload["inputs"]["alert"]}}
+    alert = Alert.from_input(payload["inputs"]["alert"])
     assert alert.issue_id == "issue" and alert.alert_id == "delivery-1"
     assert alert.app_id == settings.app_id and alert.app_version == "5.2.5"
     assert alert.title == "Crash" and alert.subtitle == "" and alert.kind == kind
@@ -86,12 +91,52 @@ def test_dispatch_failure_is_not_reported_as_delivery(monkeypatch, capsys):
     import main
     monkeypatch.setattr(main, "load_settings", lambda: SimpleNamespace(app_id="app"))
     def fail(*_args):
-        raise GitHubError(403, "installation token")
-    monkeypatch.setattr(main, "app_client", fail)
+        raise GitHubError(403, "POST")
+
+    monkeypatch.setattr(main, "app_client", lambda *_args: SimpleNamespace(rest=fail))
     event = native_event("crashlytics.newFatalIssue", "app")
-    with pytest.raises(GitHubError):
+    with pytest.raises(GitHubError, match="403"):
         main.crashlyticsNewFatal(event)
     assert "Dispatched" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state", ["active", "disabled_manually"])
+def test_deploy_preflight_reads_the_standalone_workflow_without_dispatch(monkeypatch, state):
+    from crashfix import deployment
+
+    requests = []
+    root = f"/repos/{deployment.AUTOMATION_REPOSITORY}"
+
+    def client(_settings, repository, permissions):
+        def rest(method, path):
+            requests.append((method, path))
+            if repository == deployment.AUTOMATION_REPOSITORY:
+                assert permissions == {"actions": "write"}
+                return {"path": ".github/workflows/autofix.yml", "state": state}
+            return {}
+        return SimpleNamespace(rest=rest)
+
+    logging = []
+    monkeypatch.setattr(deployment, "load_settings", lambda: SimpleNamespace(project_id="test-project"))
+    monkeypatch.setattr(deployment, "app_client", client)
+    monkeypatch.setattr("google.auth.default", lambda **_kwargs: (object(), None))
+
+    def query(url, **kwargs):
+        logging.append(url)
+        assert kwargs["json"]["resourceNames"] == ["projects/test-project"]
+        return SimpleNamespace(status_code=200, json=lambda: {"entries": []})
+
+    monkeypatch.setattr("google.auth.transport.requests.AuthorizedSession",
+                        lambda _credentials: SimpleNamespace(post=query))
+    if state == "active":
+        deployment.preflight()
+        assert logging == ["https://logging.googleapis.com/v2/entries:list"]
+    else:
+        with pytest.raises(RuntimeError, match="workflow is not active"):
+            deployment.preflight()
+        assert not logging
+    assert requests[-1] == ("GET", f"{root}/actions/workflows/autofix.yml")
+    assert all(method == "GET" for method, _path in requests)
 
 
 def test_github_client_cannot_merge_or_cross_repository():

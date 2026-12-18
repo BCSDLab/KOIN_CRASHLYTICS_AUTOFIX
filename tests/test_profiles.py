@@ -119,13 +119,11 @@ def test_trusted_profile_precedes_direct_targets_and_keeps_whitelist(tmp_path):
 PUBLICATION = """
 import json, os
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 from crashfix import runner, avd
 from crashfix.config import load_settings
 from crashfix.github import GitHub
 from crashfix.models import Alert
-from crashfix.publish import _issue_context
 
 settings = load_settings()
 alert = Alert("native-issue", settings.app_id, "1.0.5", "delivery", "2026-12-02T00:00:00Z", "Crash", "", "nonfatal")
@@ -140,38 +138,27 @@ repositories, links = [], {}
 def client(settings, repository, permissions):
     repositories.append(repository)
     return GitHub(repository, "test-token", "bot[bot]")
-def issue(github, alert, proposal, run_url, *, crashlytics_url):
-    links["issue_body"] = _issue_context(alert, run_url, crashlytics_url)
-    return {"number": 1, "url": "https://github.com/" + github.repository + "/issues/1"}
-def publication(*args, **kwargs):
-    links["publication"] = kwargs["crashlytics_url"]
-    return kwargs["issue"]
-with patch.multiple(runner, app_client=client, resume_publication=lambda *args: None,
-                    analyze=lambda *args: {}, validate_proposal=lambda *args: None,
-                    publish_issue=issue, publish=publication), patch.object(GitHub, "checkout", side_effect=lambda sha, destination: destination.mkdir(parents=True)):
-    links["issue"] = runner.run(alert, settings, evidence=bundle, run_url=run_url)
-def notification(*args):
-    links["notification"] = args[-1]
-    return {"status": "not_configured"}
-with patch.object(avd, "unseal", side_effect=[bundle, {}]), patch.object(avd, "notify", side_effect=notification), patch.object(avd, "_summary"):
-    avd.report(Path("unused-evidence"), Path("unused-reproduction"), settings, operation="notify")
+def publication(github, alert, proposal, base_sha, proof, run_url, *, crashlytics_url):
+    links["publication"] = crashlytics_url
+    return {"repository": github.repository, "base_sha": base_sha}
+candidate = {"alert_identity": alert.identity, "base_sha": bundle["production_sha"], "proposal": {}}
+with patch.multiple(runner, app_client=client, verified_candidate=lambda *args: {}, publish=publication):
+    links["publication_result"] = runner.publish_candidate(alert, settings, candidate, Path("proof.json"), run_url)
 links["inconclusive_package"] = avd._inconclusive(alert, event, "unavailable")["package"]
 print(json.dumps({"repositories": repositories, "links": links, "project": settings.project_id}))
 """
 
 
 @pytest.mark.parametrize("targets", [None, STAGE], ids=["production-defaults", "trusted-stage"])
-def test_profile_drives_constructed_issue_publication_and_notification_links(tmp_path, targets):
+def test_profile_drives_publication_and_avd_package(tmp_path, targets):
     result = isolated(PUBLICATION, tmp_path, targets)
     assert result.returncode == 0, result.stderr
     actual = json.loads(result.stdout)
     expected = targets or DEFAULTS
     url = f"https://console.firebase.google.com/project/{actual['project']}/crashlytics/app/android:{expected[2]}/issues/native-issue"
     assert actual["repositories"] == [expected[0]]
-    assert actual["links"]["issue"]["url"] == f"https://github.com/{expected[0]}/issues/1"
-    assert f"]({url})" in actual["links"]["issue_body"]
+    assert actual["links"]["publication_result"]["repository"] == expected[0]
     assert actual["links"]["publication"] == url
-    assert actual["links"]["notification"] == url
     assert actual["links"]["inconclusive_package"] == expected[2]
 
 
@@ -183,26 +170,25 @@ def test_native_dispatch_uses_configured_automation_repository(tmp_path, targets
         from unittest.mock import patch
         import main
         from crashfix.config import load_settings
-        from crashfix.github import GitHub
         settings = load_settings()
         calls = []
-        class Session:
-            def request(self, method, url, **kwargs):
-                calls.append({"method": method, "url": url, "body": kwargs["json"]})
-                return SimpleNamespace(status_code=204)
-        def client(settings, repository, permissions):
-            return GitHub(repository, "test-token", "bot[bot]", Session())
         event = SimpleNamespace(app_id=settings.app_id, id="delivery", time="2026-12-02T00:00:00Z",
             data=SimpleNamespace(payload=SimpleNamespace(issue=SimpleNamespace(
                 id="native-issue", app_version="1.0.5", title="Crash", subtitle=""))))
+        def client(settings, repository, permissions):
+            return SimpleNamespace(rest=lambda method, path, payload: calls.append([repository, method, path, payload]))
         with patch.object(main, "app_client", side_effect=client), contextlib.redirect_stdout(io.StringIO()):
             main.dispatch_alert(event, "nonfatal")
         print(json.dumps(calls))
         """, tmp_path, targets)
     assert result.returncode == 0, result.stderr
     calls = json.loads(result.stdout)
-    expected = targets or DEFAULTS
     assert len(calls) == 1
-    assert calls[0]["url"] == f"https://api.github.com/repos/{expected[1]}/actions/workflows/autofix.yml/dispatches"
-    assert calls[0]["body"]["ref"] == "main"
-    assert json.loads(calls[0]["body"]["inputs"]["alert"])["issue_id"] == "native-issue"
+    repository = (targets or DEFAULTS)[1]
+    selected, method, path, payload = calls[0]
+    assert (selected, method, path) == (repository, "POST", f"/repos/{repository}/actions/workflows/autofix.yml/dispatches")
+    alert = json.loads(payload["inputs"]["alert"])
+    assert alert["issue_id"] == "native-issue"
+    assert alert["app_id"] == "1:121690764257:android:97e8f137f03bd16ee118a0"
+    assert alert["kind"] == "nonfatal" and alert["alert_id"] == "delivery"
+

@@ -256,7 +256,8 @@ class RepositorySources:
         """Return at most 2,000 safe paths; use literal search for specific callers."""
         return self._files(checkout)[:2000]
 
-    def read(self, checkout: str, path: str, start: int = 1, end: int = 240) -> str:
+    def read(self, checkout: str, path: str, start: int = 1, end: int = 240, *,
+             max_output_chars: int | None = MAX_OUTPUT_CHARS) -> str:
         if (isinstance(start, bool) or isinstance(end, bool)
                 or not isinstance(start, int) or not isinstance(end, int)
                 or start < 1 or end < start or end - start + 1 > MAX_READ_LINES):
@@ -265,7 +266,7 @@ class RepositorySources:
         if start > len(lines):
             raise SourceError("Start line is outside the source file")
         result = "\n".join(f"{number}: {lines[number - 1]}" for number in range(start, min(end, len(lines)) + 1))
-        if len(result) > MAX_OUTPUT_CHARS:
+        if max_output_chars is not None and len(result) > max_output_chars:
             raise SourceError("Requested source exceeds the output bound; request fewer lines")
         return result
 

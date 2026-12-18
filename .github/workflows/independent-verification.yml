@@ -1,0 +1,116 @@
+name: Independent Crashlytics Fix Verification
+on:
+  workflow_call:
+    inputs:
+      alert:
+        type: string
+        required: true
+    secrets:
+      CRASHLYTICS_GITHUB_APP_PRIVATE_KEY:
+        required: true
+    outputs:
+      passed:
+        value: ${{ jobs.verify.outputs.passed }}
+permissions:
+  contents: read
+jobs:
+  budget:
+    if: >-
+      github.repository == 'BCSDLab/KOIN_CRASHLYTICS_AUTOFIX' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      job_minutes: ${{ steps.budget.outputs.job_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the verifier job limit
+        id: budget
+        run: |
+          minutes=$(jq -er '.job_minutes | select(. > 0 and . <= 360 and . == floor)' crashfix/verification-budget.json)
+          printf 'job_minutes=%s\n' "$minutes" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(needs.budget.outputs.job_minutes) }}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      passed: ${{ steps.gate.outputs.passed }}
+    env:
+      KOIN_VERIFY_IMAGE: gradle@sha256:ce50078d456e497bc86b76d386503e84aa45416d85069ad66bc072bf07566b25
+      KOIN_VERIFY_REPOSITORY_DIR: ${{ github.workspace }}/_verification_source
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: crash-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Decrypt candidate and export only patch files and verifier inputs
+        id: handoff
+        env:
+          AUTOFIX_GITHUB_REPOSITORY: ${{ vars.AUTOFIX_GITHUB_REPOSITORY || 'BCSDLab/KOIN_ANDROID' }}
+          CRASHLYTICS_ALERT: ${{ inputs.alert }}
+          CRASHLYTICS_GITHUB_APP_PRIVATE_KEY: ${{ secrets.CRASHLYTICS_GITHUB_APP_PRIVATE_KEY }}
+        run: |
+          python -m crashfix.verification prepare \
+            --candidate "$RUNNER_TEMP/candidate/candidate.enc" --output "$RUNNER_TEMP/verifier-candidate.json"
+      - name: Load the pinned Java 17 verifier image
+        run: timeout --kill-after=10s 120s docker pull -- "$KOIN_VERIFY_IMAGE"
+      - uses: actions/checkout@v4
+        with:
+          repository: BCSDLab/KOIN_ANDROID
+          ref: ${{ steps.handoff.outputs.base }}
+          path: _verification_source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+      - name: Assemble the candidate and prepare trusted dependencies
+        timeout-minutes: ${{ fromJSON(steps.handoff.outputs.prepare_minutes) }}
+        run: |
+          export KOIN_VERIFY_SDK_DIR="${ANDROID_HOME:?GitHub runner Android SDK is unavailable}"
+          export KOIN_VERIFY_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/koin-verifier-cache.XXXXXX")"
+          verifier=verify/external-verify.mjs
+          node "$verifier" --assemble --input "$RUNNER_TEMP/verifier-candidate.json" \
+            --output "$RUNNER_TEMP/verification-input.json"
+          node "$verifier" --prepare --input "$RUNNER_TEMP/verification-input.json" \
+            --output "$RUNNER_TEMP/preparation-proof.json"
+          printf 'KOIN_VERIFY_CACHE_DIR=%s\n' "$KOIN_VERIFY_CACHE_DIR" >> "$GITHUB_ENV"
+      - name: Verify isolated Android snapshots
+        timeout-minutes: ${{ fromJSON(steps.handoff.outputs.verification_minutes) }}
+        run: |
+          export KOIN_VERIFY_SDK_DIR="${ANDROID_HOME:?GitHub runner Android SDK is unavailable}"
+          node verify/external-verify.mjs --input "$RUNNER_TEMP/verification-input.json" \
+            --output "$RUNNER_TEMP/verification-proof.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crashlytics-independent-proof
+          path: ${{ runner.temp }}/verification-proof.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Require passed independent proof
+        id: gate
+        shell: bash
+        run: |
+          if ! node -e 'process.exitCode = require(process.argv[1]).state === "passed" ? 0 : 1' \
+            "$RUNNER_TEMP/verification-proof.json"; then
+            echo '::error::Independent verification did not pass. See the verifier proof artifact.'
+            exit 1
+          fi
+          echo 'passed=true' >> "$GITHUB_OUTPUT"

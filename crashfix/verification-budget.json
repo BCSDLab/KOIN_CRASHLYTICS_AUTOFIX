@@ -1,0 +1,11 @@
+{
+  "regression_seconds": 300,
+  "baseline_seconds": 600,
+  "build_seconds": 600,
+  "prepare_seconds": 780,
+  "cleanup_seconds": 15,
+  "verification_overhead_seconds": 300,
+  "prepare_overhead_seconds": 105,
+  "job_overhead_minutes": 10,
+  "job_minutes": 360
+}

@@ -1,0 +1,8 @@
+{
+  "relative": "[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*",
+  "privatePart": "(?:^|/)(?:(?:credentials|secrets|node_modules|venv|__pycache__|key\\.properties|local\\.properties|gradle\\.properties|google-services\\.json|googleservice-info\\.plist|id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:/|$)|credentials\\.|secrets\\.|service-account|service_account)|(?:\\.pem|\\.key|\\.p12|\\.pfx|\\.jks|\\.keystore)(?:/|$)",
+  "sourceRoot": "^((?:koin|domain|data|core(?:/[A-Za-z0-9_-]+)?|feature/[A-Za-z0-9_-]+))/src/(main|test|testDebug)/(?:java|kotlin)/",
+  "nestedTest": "(?:^|/)src/(?:test[^/]*|[^/]*test)/",
+  "unitFile": "[^/]+\\.(?:kt|java)",
+  "regressionFile": "[^/]*(?:Test|Tests)\\.(?:kt|java)"
+}
