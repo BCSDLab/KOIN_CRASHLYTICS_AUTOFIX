@@ -122,10 +122,16 @@ def main():
             + 2 * len(changed_modules) * (_BUDGET["baseline_seconds"] + cleanup)
             + _BUDGET["build_seconds"] + cleanup + _BUDGET["verification_overhead_seconds"]
         )
-        # Reserve 25 minutes of the hosted job's six-hour limit for steps outside verification.
-        minutes = min((seconds + 59) // 60, _BUDGET["verification_max_minutes"])
+        prepare_seconds = _BUDGET["prepare_seconds"] + cleanup + _BUDGET["prepare_overhead_seconds"]
+        prepare_minutes = (prepare_seconds + 59) // 60
+        available_minutes = _BUDGET["job_minutes"] - prepare_minutes - _BUDGET["job_overhead_minutes"]
+        if available_minutes <= 0:
+            raise ValueError("Verification job has no time left after preparation")
+        minutes = min((seconds + 59) // 60, available_minutes)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
-            stream.write(f"base={request['baseSha']}\nverification_minutes={minutes}\n")
+            stream.write(
+                f"base={request['baseSha']}\nprepare_minutes={prepare_minutes}\nverification_minutes={minutes}\n"
+            )
     return 0
 
 

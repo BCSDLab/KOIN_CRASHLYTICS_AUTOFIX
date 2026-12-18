@@ -210,8 +210,16 @@ def test_verification_requires_immutable_source_and_all_required_checks(tmp_path
         verified_candidate(value, runner.APP_REPOSITORY, path)
 
 
-@pytest.mark.parametrize("regression_modules,minutes", [(1, "47"), (5, "191"), (15, "335")])
-def test_prepared_verification_budget_includes_each_module_and_cleanup(tmp_path, monkeypatch, regression_modules, minutes):
+@pytest.mark.parametrize(
+    "regression_modules,overrides,prepare_minutes,minutes",
+    [(1, {}, "15", "47"), (5, {}, "15", "191"), (15, {}, "15", "335"),
+     (15, {"job_minutes": 120, "prepare_seconds": 840}, "16", "94")],
+)
+def test_prepared_verification_budget_includes_each_module_and_cleanup(
+    tmp_path, monkeypatch, regression_modules, overrides, prepare_minutes, minutes,
+):
+    for key, value in overrides.items():
+        monkeypatch.setitem(verification._BUDGET, key, value)
     value = proposal()
     if regression_modules > 1:
         template = value["files"][1]["content"]
@@ -231,7 +239,7 @@ def test_prepared_verification_budget_includes_each_module_and_cleanup(tmp_path,
     handoff.seal(candidate, encrypted, purpose="candidate")
     assert verification.main() == 0
     assert dict(line.split("=", 1) for line in outputs.read_text().splitlines()) == {
-        "base": PARENT, "verification_minutes": minutes,
+        "base": PARENT, "prepare_minutes": prepare_minutes, "verification_minutes": minutes,
     }
 
 

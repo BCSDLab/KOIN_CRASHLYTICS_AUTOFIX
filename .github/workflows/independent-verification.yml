@@ -14,13 +14,29 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  budget:
     if: >-
       github.repository == 'BCSDLab/KOIN_CRASHLYTICS_AUTOFIX' &&
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 5
+    outputs:
+      job_minutes: ${{ steps.budget.outputs.job_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the verifier job limit
+        id: budget
+        run: |
+          minutes=$(jq -er '.job_minutes | select(. > 0 and . <= 360 and . == floor)' crashfix/verification-budget.json)
+          printf 'job_minutes=%s\n' "$minutes" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(needs.budget.outputs.job_minutes) }}
     defaults:
       run:
         shell: bash
@@ -65,7 +81,7 @@ jobs:
         with:
           node-version: '24.22.1'
       - name: Assemble the candidate and prepare trusted dependencies
-        timeout-minutes: 15
+        timeout-minutes: ${{ fromJSON(steps.handoff.outputs.prepare_minutes) }}
         run: |
           export KOIN_VERIFY_SDK_DIR="${ANDROID_HOME:?GitHub runner Android SDK is unavailable}"
           export KOIN_VERIFY_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/koin-verifier-cache.XXXXXX")"
