@@ -289,9 +289,13 @@ project(':domain') {
     afterEvaluate {
       tasks.named('test') {
         reports.junitXml.outputLocation.set(layout.buildDirectory.dir('android-style/test-results'))
-        doFirst {
+        doFirst { testTask ->
           if (rootProject.file('AGENTS.md').exists() || java.nio.file.Files.isSymbolicLink(rootProject.file('AGENTS.md').toPath())) {
             throw new GradleException('Documentation link reached executable snapshot')
+          }
+          def hasCandidateTest = testTask.project.file('src/test/java/in/koreatech/koin/RegressionTest.java').exists()
+          if (hasCandidateTest != !testTask.filter.commandLineIncludePatterns.empty) {
+            throw new GradleException('Candidate test visibility does not match verification phase')
           }
         }
       }

@@ -545,9 +545,9 @@ export function runExternalVerification(input, options = {}) {
       }
       proof.passedChecks.push(...classes.map((name) => `base-fail-fixed-pass:${module}:${name}`));
     }
-    // Run the original suites without candidate tests; Gradle resolves class names and variant source sets.
+    // Remove the temporary base copies and the candidate tests before running the original suites.
     for (const { path } of inspected.tests) {
-      rmSync(join(baseDir, path));
+      rmSync(join(baseDir, path), { force: true });
       rmSync(join(headDir, path));
     }
     groupIndex = 0;
